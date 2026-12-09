@@ -2,9 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::core::{w, s, BOOL, GUID, HSTRING};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, PROPERTYKEY, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -37,14 +37,15 @@ use windows::Win32::UI::Shell::{
     APPBARDATA, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, FindWindowW, FlashWindow, GetAncestor, GetClassNameW,
-    GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowPlacement,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    IsZoomed, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync,
-    EVENT_OBJECT_SHOW, GA_ROOTOWNER, GWL_EXSTYLE, GW_OWNER, HWND_TOP, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    BringWindowToTop, EnumChildWindows, EnumWindows, FindWindowW, FlashWindow, GetAncestor,
+    GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongW,
+    GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, SetWindowPos,
+    ShowWindow, ShowWindowAsync, EVENT_OBJECT_SHOW, GA_ROOTOWNER, GWL_EXSTYLE, GW_OWNER, HWND_TOP,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WM_CLOSE,
+    WM_COMMAND, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use winreg::enums::*;
 use winreg::RegKey;
@@ -1328,6 +1329,54 @@ static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static TB_ENFORCER_WANTED_PID: AtomicU32 = AtomicU32::new(0);
 static TB_HOOKS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 static TB_HOOKED_PID: AtomicU32 = AtomicU32::new(0);
+static LAST_DISPLAY_WAKE_MS: AtomicU64 = AtomicU64::new(0);
+const DISPLAY_WAKE_SETTLE_MS: u64 = 2500;
+
+fn shell_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn is_within_display_wake_settle(now_ms: u64, last_wake_ms: u64) -> bool {
+    last_wake_ms != 0 && now_ms >= last_wake_ms && now_ms.saturating_sub(last_wake_ms) < DISPLAY_WAKE_SETTLE_MS
+}
+
+pub fn mark_display_wake_event() {
+    LAST_DISPLAY_WAKE_MS.store(shell_epoch_ms(), Ordering::Release);
+}
+
+#[cfg(test)]
+pub fn reset_display_wake_event_for_test() {
+    LAST_DISPLAY_WAKE_MS.store(0, Ordering::Release);
+}
+
+pub fn is_display_wake_settling() -> bool {
+    is_within_display_wake_settle(shell_epoch_ms(), LAST_DISPLAY_WAKE_MS.load(Ordering::Acquire))
+}
+
+pub fn is_explorer_autohide_conflict_dialog(
+    exe_name: &str,
+    class_name: &str,
+    title: &str,
+    body_text: &str,
+) -> bool {
+    if !exe_name.trim().eq_ignore_ascii_case("explorer.exe") {
+        return false;
+    }
+    if class_name.trim() != "#32770" {
+        return false;
+    }
+    let title_l = title.trim().to_ascii_lowercase();
+    if !(title_l == "taskbar" || title_l.contains("taskbar") || title_l.contains("thanh tác vụ")) {
+        return false;
+    }
+    let body_l = body_text.to_ascii_lowercase();
+    body_l.contains("auto-hide toolbar")
+        && (body_l.contains("already hidden on this side")
+            || body_l.contains("only one auto-hide toolbar per side"))
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskbarConflictInfo {
@@ -1909,7 +1958,7 @@ impl TaskbarHideController {
                         owner != 0 && ops.is_window_valid(owner) && !taskbars.contains(&owner)
                     })
                 });
-                if stale_explorer_owner {
+                if stale_explorer_owner || is_display_wake_settling() {
                     if mode == TaskbarHideMode::Autohide {
                         self.active = false;
                         self.mode = mode;
@@ -1920,7 +1969,7 @@ impl TaskbarHideController {
                         return Ok(false);
                     }
                     // In Complete hide mode, skip ABM_SETSTATE when Explorer edge registration is stale
-                    // and still hide the taskbar windows cleanly.
+                    // or still settling after display wake, and still hide taskbar windows cleanly.
                     changed_autohide = false;
                 } else {
                     let target_ab = (cur_ab & ABS_ALWAYSONTOP_FLAG) | ABS_AUTOHIDE_FLAG;
@@ -2333,6 +2382,64 @@ pub fn set_taskbar_hidden_with_mode(
 
 pub fn reconcile_taskbar_hidden(data_dir: &Path, reason: &str) -> TaskbarHideStatus {
     lock(&TB_CONTROLLER).reconcile(&RealTaskbarShellOps, data_dir, reason)
+}
+
+pub fn dismiss_explorer_autohide_wake_dialog_if_present() -> bool {
+    let should_guard = {
+        let ctrl = lock(&TB_CONTROLLER);
+        ctrl.desired_hidden && ctrl.mode != TaskbarHideMode::CompleteNoAutohide
+    };
+    if !should_guard {
+        return false;
+    }
+
+    unsafe extern "system" fn collect_child_text(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let out = unsafe { &mut *(lp.0 as *mut String) };
+        let t = text_of(hwnd);
+        if !t.trim().is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(t.trim());
+        }
+        BOOL(1)
+    }
+
+    unsafe extern "system" fn check_dialog(hwnd: HWND, lp: LPARAM) -> BOOL {
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return BOOL(1);
+        }
+        if class_of(hwnd) != "#32770" {
+            return BOOL(1);
+        }
+        let title = text_of(hwnd);
+        let title_l = title.trim().to_ascii_lowercase();
+        if !(title_l == "taskbar" || title_l.contains("taskbar") || title_l.contains("thanh tác vụ")) {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        let exe_name = RealTaskbarShellOps.query_process_name(pid);
+        let mut body = String::new();
+        unsafe {
+            let _ = EnumChildWindows(Some(hwnd), Some(collect_child_text), LPARAM(&mut body as *mut String as isize));
+        }
+        if is_explorer_autohide_conflict_dialog(&exe_name, "#32770", &title, &body) {
+            let dismissed = unsafe { &mut *(lp.0 as *mut bool) };
+            // IDOK == 1 dismisses the Explorer info dialog cleanly; fall back to WM_CLOSE if rejected.
+            if unsafe { PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(1), LPARAM(0)) }.is_err() {
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+            *dismissed = true;
+        }
+        BOOL(1)
+    }
+
+    let mut dismissed = false;
+    unsafe {
+        let _ = EnumWindows(Some(check_dialog), LPARAM(&mut dismissed as *mut bool as isize));
+    }
+    dismissed
 }
 
 // ============================================================
@@ -3463,6 +3570,81 @@ mod tests {
         assert!(!is_valid_non_broadcast_hwnd(0));
         assert!(!is_valid_non_broadcast_hwnd(-1));
         assert!(is_valid_non_broadcast_hwnd(0x1234));
+    }
+
+    #[test]
+    fn display_wake_settle_cooldown_blocks_abm_setstate_during_wake_window() {
+        struct ResetWake(u64);
+        impl Drop for ResetWake {
+            fn drop(&mut self) {
+                LAST_DISPLAY_WAKE_MS.store(self.0, Ordering::Release);
+            }
+        }
+        let orig = LAST_DISPLAY_WAKE_MS.load(Ordering::Acquire);
+        let _reset = ResetWake(orig);
+
+        assert!(!is_within_display_wake_settle(10_000, 0));
+        assert!(is_within_display_wake_settle(10_500, 10_000));
+        assert!(is_within_display_wake_settle(10_000 + DISPLAY_WAKE_SETTLE_MS - 1, 10_000));
+        assert!(!is_within_display_wake_settle(10_000 + DISPLAY_WAKE_SETTLE_MS, 10_000));
+
+        let dir = temp_tb_dir("wake_settle_cooldown");
+        let ops = MockTaskbarShellOps::new_two_monitor(ABS_ALWAYSONTOP_FLAG);
+        let mut ctrl = TaskbarHideController::default();
+
+        mark_display_wake_event();
+        let res = ctrl.set_hidden_with_mode(&ops, true, TaskbarHideMode::Autohide, &dir);
+        assert_eq!(res, Ok(false));
+        assert_eq!(ctrl.snapshot().status, "waiting");
+        assert!(ops.inner.lock().unwrap().set_state_calls.is_empty());
+
+        LAST_DISPLAY_WAKE_MS.store(0, Ordering::Release);
+        assert_eq!(
+            ctrl.set_hidden_with_mode(&ops, true, TaskbarHideMode::Autohide, &dir),
+            Ok(true)
+        );
+        ctrl.restore(&ops);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_autohide_conflict_dialog_matcher_is_strictly_scoped() {
+        assert!(is_explorer_autohide_conflict_dialog(
+            "explorer.exe",
+            "#32770",
+            "Taskbar",
+            "A toolbar is already hidden on this side of your screen.\nYou can have only one auto-hide toolbar per side.",
+        ));
+        assert!(is_explorer_autohide_conflict_dialog(
+            "Explorer.EXE",
+            "#32770",
+            "Thanh tác vụ",
+            "A toolbar is already hidden on this side of your screen. You can have only one auto-hide toolbar per side.",
+        ));
+        assert!(!is_explorer_autohide_conflict_dialog(
+            "notepad.exe",
+            "#32770",
+            "Taskbar",
+            "A toolbar is already hidden on this side of your screen. You can have only one auto-hide toolbar per side.",
+        ));
+        assert!(!is_explorer_autohide_conflict_dialog(
+            "explorer.exe",
+            "Shell_TrayWnd",
+            "Taskbar",
+            "A toolbar is already hidden on this side of your screen.",
+        ));
+        assert!(!is_explorer_autohide_conflict_dialog(
+            "explorer.exe",
+            "#32770",
+            "Confirm File Replace",
+            "A toolbar is already hidden on this side of your screen.",
+        ));
+        assert!(!is_explorer_autohide_conflict_dialog(
+            "explorer.exe",
+            "#32770",
+            "Taskbar",
+            "Some unrelated explorer dialog text.",
+        ));
     }
 }
 
