@@ -7,12 +7,13 @@
 **Dynamic Island, Liquid Glass Desktop Widgets, Smart Lunar/Google Calendar, Music Player & Windows Shell Suite**
 
 [![Version](https://img.shields.io/badge/version-1.0.1-0a84ff?style=for-the-badge)](https://github.com/ThanhDuy-Dev2006/Nimovay-Island/releases/tag/v1.0.1)
+[![Website](https://img.shields.io/badge/Website-Showcase-10b981?style=for-the-badge)](https://thanhduy-dev2006.github.io/Nimovay-Island/)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078d4?style=for-the-badge&logo=windows)](https://github.com/ThanhDuy-Dev2006/Nimovay-Island)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-ffc131?style=for-the-badge&logo=tauri&logoColor=111)](https://v2.tauri.app/)
 [![License](https://img.shields.io/badge/License-GPL--3.0--only-6366f1?style=for-the-badge)](LICENSE)
 
 <p>
-  <strong>English</strong> &nbsp;·&nbsp; <a href="README.vi.md">Tiếng Việt</a>
+  <strong>English</strong> &nbsp;·&nbsp; <a href="README.vi.md">Tiếng Việt</a> &nbsp;·&nbsp; <a href="https://thanhduy-dev2006.github.io/Nimovay-Island/"><strong>Product Showcase Website</strong></a>
 </p>
 
 <br />
