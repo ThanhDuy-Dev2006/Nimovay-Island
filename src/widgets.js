@@ -6858,6 +6858,13 @@ listen("island-widget-viewport-restored",async()=>{
   if(viewMode!=="widgets")return;
   await loadThemePackData();renderWidgets();scheduleSyncRects();syncWidgetRuntimePause(true);
 }).catch(()=>{});
+listen("island-power-wake",async()=>{
+  if(viewMode!=="widgets")return;
+  await loadThemePackData();
+  renderWidgets();
+  scheduleSyncRects();
+  syncWidgetRuntimePause(true);
+}).catch(()=>{});
 window.addEventListener("beforeunload", () => {
   if (typeof stopReferenceLyricsTimer === "function") stopReferenceLyricsTimer();
   if (volThrottleTimer) {
