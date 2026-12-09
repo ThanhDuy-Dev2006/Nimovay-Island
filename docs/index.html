@@ -1,323 +1,594 @@
-<!DOCTYPE html>
-<html lang="en">
+<!doctype html>
+<html lang="vi">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Nimovay — Windows Desktop Companion &amp; Two-Way Google Tasks Sync</title>
-  <meta name="description" content="Nimovay is a smart Windows desktop companion featuring a Dynamic Island HUD, interactive desktop widgets, music studio, AI assistant, and optional two-way Google Tasks synchronization.">
-  <link rel="icon" type="image/png" href="./assets/nimovay-logo-120.png">
-  <style>
-    :root {
-      color-scheme: dark;
-      --bg: #0b0e14;
-      --surface: #131822;
-      --surface-2: #19202d;
-      --border: rgba(255, 255, 255, 0.1);
-      --text: #f3f6fb;
-      --muted: #9aa6b8;
-      --accent: #f97316;
-      --accent-soft: rgba(249, 115, 22, 0.14);
-      --ok: #22c55e;
-      --radius: 16px;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif;
-      background: radial-gradient(circle at top right, rgba(249, 115, 22, 0.12), transparent 42%), var(--bg);
-      color: var(--text);
-      line-height: 1.6;
-    }
-    a { color: #fb923c; text-decoration: none; }
-    a:hover { text-decoration: underline; }
-    .wrap {
-      max-width: 980px;
-      margin: 0 auto;
-      padding: 24px 20px 64px;
-    }
-    header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      flex-wrap: wrap;
-      padding: 12px 0 28px;
-      border-bottom: 1px solid var(--border);
-    }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      font-weight: 700;
-      font-size: 1.15rem;
-      color: var(--text);
-    }
-    .brand img {
-      width: 40px;
-      height: 40px;
-      border-radius: 10px;
-    }
-    nav {
-      display: flex;
-      align-items: center;
-      gap: 20px;
-      flex-wrap: wrap;
-      font-size: 0.95rem;
-    }
-    nav a { color: var(--muted); font-weight: 500; }
-    nav a:hover, nav a.active { color: var(--text); text-decoration: none; }
-    .hero {
-      display: grid;
-      grid-template-columns: auto 1fr;
-      gap: 28px;
-      align-items: center;
-      margin-top: 36px;
-      padding: 32px;
-      background: linear-gradient(145deg, rgba(25, 32, 45, 0.95), rgba(15, 20, 29, 0.98));
-      border: 1px solid var(--border);
-      border-radius: 22px;
-    }
-    .hero-logo {
-      width: 104px;
-      height: 104px;
-      border-radius: 24px;
-      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
-    }
-    .badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 5px 12px;
-      border-radius: 999px;
-      background: var(--accent-soft);
-      color: #fdba74;
-      font-size: 0.82rem;
-      font-weight: 600;
-      margin-bottom: 10px;
-    }
-    h1 {
-      margin: 0 0 10px;
-      font-size: clamp(1.75rem, 3vw, 2.35rem);
-      line-height: 1.2;
-    }
-    .subtitle {
-      margin: 0 0 8px;
-      color: var(--text);
-      font-size: 1.05rem;
-    }
-    .subtitle-vi {
-      margin: 0 0 18px;
-      color: var(--muted);
-      font-size: 0.95rem;
-    }
-    .actions {
-      display: flex;
-      gap: 12px;
-      flex-wrap: wrap;
-    }
-    .btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 10px 18px;
-      border-radius: 12px;
-      font-weight: 600;
-      font-size: 0.92rem;
-      border: 1px solid var(--border);
-      background: var(--surface-2);
-      color: var(--text);
-    }
-    .btn.primary {
-      background: var(--accent);
-      border-color: var(--accent);
-      color: #11141a;
-    }
-    .btn:hover { text-decoration: none; filter: brightness(1.06); }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-      gap: 16px;
-      margin-top: 28px;
-    }
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 22px;
-    }
-    .card h2, .section h2 {
-      margin: 0 0 10px;
-      font-size: 1.15rem;
-      display: flex;
-      align-items: center;
-      gap: 10px;
-    }
-    .card p {
-      margin: 0;
-      color: var(--muted);
-      font-size: 0.95rem;
-    }
-    .section {
-      margin-top: 28px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 26px;
-    }
-    .section p, .section li {
-      color: var(--muted);
-      font-size: 0.96rem;
-    }
-    .section ul {
-      margin: 10px 0 0;
-      padding-left: 20px;
-    }
-    code {
-      background: rgba(255, 255, 255, 0.07);
-      padding: 2px 7px;
-      border-radius: 6px;
-      font-size: 0.88em;
-      color: #fed7aa;
-    }
-    footer {
-      margin-top: 40px;
-      padding-top: 20px;
-      border-top: 1px solid var(--border);
-      display: flex;
-      justify-content: space-between;
-      gap: 12px;
-      flex-wrap: wrap;
-      color: var(--muted);
-      font-size: 0.88rem;
-    }
-    .footer-links {
-      display: flex;
-      gap: 18px;
-      flex-wrap: wrap;
-    }
-    @media (max-width: 680px) {
-      .hero {
-        grid-template-columns: 1fr;
-        text-align: center;
-      }
-      .hero-logo { margin: 0 auto; }
-      .actions { justify-content: center; }
-    }
-  </style>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://api.github.com; object-src 'none'; base-uri 'self'" />
+  <title>Nimovay — Đảo nổi, Widget Kính lỏng, Lịch Âm &amp; Shell Windows 10 / 11</title>
+  <meta name="description" content="Nimovay mang Đảo nổi 11 chế độ, 49+ Desktop Widgets &amp; Kính lỏng, Lịch Âm/Dương + đồng bộ 2 chiều Google Calendar/Tasks, Music Studio, Hình nền Video D3D11 và Kính Taskbar lên Windows 10 / 11." />
+  <meta name="theme-color" content="#050608" />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="Nimovay — Người bạn đồng hành toàn diện trên Windows" />
+  <meta property="og:description" content="Đảo nổi thông minh, Widget Kính lỏng, Lịch Âm/Google Calendar 2 chiều, Music Studio &amp; Shell Windows gốc trong một ứng dụng gọn nhẹ." />
+  <meta property="og:image" content="./screenshots/hero-desktop.png" />
+  <link rel="icon" type="image/png" href="./assets/nimovay-logo-120.png" />
+  <link rel="stylesheet" href="./site.css" />
 </head>
 <body>
-  <div class="wrap">
-    <header>
-      <a class="brand" href="./index.html">
-        <img src="./assets/nimovay-logo-120.png" alt="Nimovay Logo">
+  <header class="nav">
+    <div class="wrap">
+      <a class="brand" href="#top">
+        <img src="./assets/nimovay-logo-120.png" alt="Nimovay Logo" width="32" height="32" />
         <span>Nimovay</span>
       </a>
-      <nav aria-label="Primary navigation">
-        <a class="active" href="./index.html">Home</a>
-        <a href="./privacy.html">Privacy Policy</a>
-        <a href="./terms.html">Terms of Service</a>
-        <a href="https://github.com/ThanhDuy-Dev2006/Nimovay-Island" target="_blank" rel="noopener noreferrer">GitHub</a>
+
+      <nav class="nav-links" aria-label="Điều hướng chính">
+        <a href="#features" data-i18n="nav.features">Tính năng</a>
+        <a href="#themes" data-i18n="nav.themes">Chủ đề</a>
+        <a href="#performance" data-i18n="nav.performance">Hiệu năng</a>
+        <a href="#privacy" data-i18n="nav.privacy">Bảo mật</a>
+        <a href="#download" data-i18n="nav.download">Tải về</a>
       </nav>
-    </header>
 
-    <section class="hero">
-      <img class="hero-logo" src="./assets/nimovay-logo-120.png" alt="Nimovay Desktop App Icon">
-      <div>
-        <div class="badge">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-            <rect x="3" y="4" width="18" height="14" rx="3"></rect>
-            <path d="M8 20h8"></path>
+      <div class="nav-right">
+        <div class="lang-pill" role="group" aria-label="Ngôn ngữ">
+          <button type="button" data-lang="vi" aria-pressed="true">VI</button>
+          <button type="button" data-lang="en" aria-pressed="false">EN</button>
+        </div>
+        <a class="nav-cta" href="https://github.com/ThanhDuy-Dev2006/Nimovay-Island/releases/latest/download/Nimovay_1.0.1_x64-setup.exe" data-i18n="nav.cta">Tải Nimovay</a>
+        <button type="button" class="nav-menu-btn" id="btnMenu" aria-label="Mở menu" aria-expanded="false">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16" />
           </svg>
-          <span>Windows 10 / Windows 11 Desktop Application</span>
-        </div>
-        <h1>Nimovay</h1>
-        <p class="subtitle">
-          An intelligent Windows desktop companion bringing life to your screen with an interactive Dynamic Island HUD, customizable desktop widgets, music player, AI assistant, and two-way Google Tasks synchronization.
-        </p>
-        <p class="subtitle-vi">
-          Người bạn đồng hành thông minh, mang sức sống đến Windows với AI, tiện ích tương tác, thú cưng ảo và khả năng cá nhân hóa.
-        </p>
-        <div class="actions">
-          <a class="btn primary" href="https://github.com/ThanhDuy-Dev2006/Nimovay-Island" target="_blank" rel="noopener noreferrer">View Source on GitHub</a>
-          <a class="btn" href="./privacy.html">Privacy Policy</a>
-          <a class="btn" href="./terms.html">Terms of Service</a>
-        </div>
+        </button>
       </div>
-    </section>
-
-    <div class="grid">
-      <article class="card">
-        <h2>
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fb923c" stroke-width="2" aria-hidden="true">
-            <path d="M9 11l3 3L22 4"></path>
-            <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path>
-          </svg>
-          Two-Way Google Tasks Sync
-        </h2>
-        <p>
-          Optional sign-in via Google OAuth 2.0 with PKCE (`127.0.0.1` local loopback) lets you view, create, complete, and delete your Google Tasks directly from the Nimovay Dynamic Island on your Windows desktop.
-        </p>
-      </article>
-
-      <article class="card">
-        <h2>
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fb923c" stroke-width="2" aria-hidden="true">
-            <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
-            <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
-            <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
-            <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
-          </svg>
-          Desktop Widgets &amp; Dock
-        </h2>
-        <p>
-          Pin interactive clocks, calendars, weather, system monitors, audio visualizers, and quick-launch tools across single or multi-monitor Windows setups.
-        </p>
-      </article>
-
-      <article class="card">
-        <h2>
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fb923c" stroke-width="2" aria-hidden="true">
-            <rect x="3" y="11" width="18" height="11" rx="2"></rect>
-            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
-          </svg>
-          Local-First Privacy
-        </h2>
-        <p>
-          Nimovay operates directly on your Windows PC with no central developer backend. OAuth tokens are encrypted locally via Windows DPAPI and are never transmitted to any developer server.
-        </p>
-      </article>
     </div>
+    <div class="mobile-drawer" id="mobileDrawer">
+      <a href="#features" data-i18n="nav.features">Tính năng</a>
+      <a href="#themes" data-i18n="nav.themes">Chủ đề</a>
+      <a href="#performance" data-i18n="nav.performance">Hiệu năng</a>
+      <a href="#privacy" data-i18n="nav.privacy">Bảo mật</a>
+      <a href="#download" data-i18n="nav.download">Tải về</a>
+    </div>
+  </header>
 
-    <section class="section">
-      <h2>
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#22c55e" stroke-width="2" aria-hidden="true">
-          <circle cx="12" cy="12" r="10"></circle>
-          <path d="M12 16v-4"></path>
-          <path d="M12 8h.01"></path>
-        </svg>
-        How Nimovay Uses Google User Data
-      </h2>
-      <p>
-        Connecting a Google account in Nimovay is completely optional. When a user explicitly clicks <strong>Sign in with Google</strong> in <em>Settings &rarr; Calendar, Tasks &amp; Health</em>:
-      </p>
-      <ul>
-        <li><code>https://www.googleapis.com/auth/tasks</code> is used strictly to read, create, update, complete, and remove the user's own Google Tasks so they stay synchronized between the user's Windows desktop and Google Tasks mobile/web apps.</li>
-        <li><code>https://www.googleapis.com/auth/userinfo.email</code> is used solely to display the signed-in Google account email address inside Nimovay Settings so the user knows which account is linked.</li>
-        <li>Tokens are stored only on the user's local Windows device in DPAPI-encrypted storage and can be removed at any time by clicking <strong>Disconnect</strong> in Nimovay Settings or revoking access in Google Account permissions.</li>
-      </ul>
-      <p style="margin-top: 14px;">
-        Read the full <a href="./privacy.html">Privacy Policy</a> and <a href="./terms.html">Terms of Service</a> for complete details.
-      </p>
+  <main id="top">
+    <section class="hero">
+      <div class="wrap">
+        <div class="kicker">
+          <span class="dot" aria-hidden="true"></span>
+          <span data-i18n="hero.kicker">Nimovay v1.0.1 · Windows 10 / 11 x64 · Mã nguồn mở GPL-3.0</span>
+        </div>
+
+        <h1>
+          <span data-i18n="hero.titleA">Desktop sống động.</span><br />
+          <span class="grad" data-i18n="hero.titleB">Thiết kế riêng cho Windows.</span>
+        </h1>
+
+        <p class="hero-lede" data-i18n="hero.lede">
+          Đảo nổi 11 chế độ thông minh, 49+ Desktop Widgets Kính lỏng, Lịch Âm/Dương Việt Nam &amp; đồng bộ 2 chiều Google Calendar/Tasks, trình phát nhạc Music Studio, hình nền Video phần cứng D3D11 và Kính Taskbar thật trong một ứng dụng duy nhất.
+        </p>
+
+        <div class="hero-actions">
+          <a class="btn primary" href="https://github.com/ThanhDuy-Dev2006/Nimovay-Island/releases/latest/download/Nimovay_1.0.1_x64-setup.exe">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 4v11M7 10l5 5 5-5M5 20h14" />
+            </svg>
+            <span class="btn-stack">
+              <small data-i18n="hero.dlSetupSub">Khuyên dùng · Bộ cài NSIS đầy đủ</small>
+              <span data-i18n="hero.dlSetupMain">Tải Setup Windows (.exe)</span>
+            </span>
+          </a>
+
+          <a class="btn" href="https://github.com/ThanhDuy-Dev2006/Nimovay-Island/releases/latest/download/Nimovay.exe">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="4" y="4" width="16" height="16" rx="3" />
+              <path d="M9 12h6M12 9v6" />
+            </svg>
+            <span class="btn-stack">
+              <small data-i18n="hero.dlPortSub">Chạy ngay không cần cài đặt</small>
+              <span data-i18n="hero.dlPortMain">Bản Portable (.exe)</span>
+            </span>
+          </a>
+
+          <a class="btn" href="https://github.com/ThanhDuy-Dev2006/Nimovay-Island" target="_blank" rel="noopener noreferrer">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9 19c-4.3 1.4-4.3-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21" />
+            </svg>
+            <span data-i18n="hero.dlSrc">Mã nguồn GitHub</span>
+          </a>
+        </div>
+
+        <div class="hero-meta">
+          <span data-i18n="hero.metaOs">Windows 10 (1809+) &amp; Windows 11 x64</span>
+          <span data-i18n="hero.metaSize">Setup ~8 MB · Portable ~25.3 MB</span>
+          <span id="jsDlCount" data-i18n="hero.metaCount">Phát hành công khai trên GitHub Releases</span>
+        </div>
+
+        <div class="stage-wrap">
+          <div class="display-frame">
+            <img src="./screenshots/hero-desktop.png" alt="Giao diện tổng thể Desktop Nimovay gồm Đảo nổi, Widget Kính lỏng và Thanh ứng dụng nổi" data-zoom data-lb-title="Nimovay Desktop — Đảo nổi, Widget Kính lỏng &amp; Thanh ứng dụng nổi" />
+          </div>
+          <div class="stage-caption">
+            <span data-i18n="hero.stageCapLeft">Ảnh chụp thật từ giao diện Nimovay — Đảo nổi, Widget Kính lỏng, Lịch Âm/Dương &amp; Thanh ứng dụng nổi</span>
+            <span data-i18n="hero.stageCapRight">Bấm vào bất kỳ ảnh nào để phóng to xem chi tiết</span>
+          </div>
+        </div>
+      </div>
     </section>
 
-    <footer>
-      <span>Nimovay &middot; Open-Source Windows Desktop Companion</span>
-      <div class="footer-links">
-        <a href="./privacy.html">Privacy Policy</a>
-        <a href="./terms.html">Terms of Service</a>
-        <a href="https://github.com/ThanhDuy-Dev2006/Nimovay-Island/issues" target="_blank" rel="noopener noreferrer">Support &amp; Contact</a>
+    <section class="sec" id="features">
+      <div class="wrap">
+        <div class="sec-head reveal">
+          <span class="sec-kicker" data-i18n="feat.kicker">Khám phá toàn bộ tính năng</span>
+          <h2 data-i18n="feat.title">Mọi tính năng đều hiện rõ trước mắt bạn.</h2>
+          <p data-i18n="feat.sub">Liệt kê đầy đủ từng module thật đang chạy trong ứng dụng, kèm ảnh giao diện thực tế để kiểm chứng trước khi tải.</p>
+        </div>
+
+        <div class="filter-bar" role="group" aria-label="Lọc theo nhóm tính năng">
+          <button type="button" class="filter-btn" data-cat="all" aria-pressed="true" data-i18n="filter.all">Tất cả tính năng (9)</button>
+          <button type="button" class="filter-btn" data-cat="island" aria-pressed="false" data-i18n="filter.island">Đảo nổi &amp; AI</button>
+          <button type="button" class="filter-btn" data-cat="widgets" aria-pressed="false" data-i18n="filter.widgets">Widgets &amp; Lịch</button>
+          <button type="button" class="filter-btn" data-cat="media" aria-pressed="false" data-i18n="filter.media">Music Studio</button>
+          <button type="button" class="filter-btn" data-cat="shell" aria-pressed="false" data-i18n="filter.shell">Dock, Search &amp; Taskbar</button>
+          <button type="button" class="filter-btn" data-cat="system" aria-pressed="false" data-i18n="filter.system">Hình nền &amp; Cài đặt</button>
+        </div>
+
+        <div class="bento-grid">
+          <!-- 1. Dynamic Island -->
+          <article class="fcard wide reveal" data-cats="island">
+            <div class="fcard-top">
+              <div class="fcard-badge-row">
+                <span class="fcard-tag" data-i18n="c1.tag">Đảo nổi · 11 Chế độ</span>
+                <div class="fcard-tabs" role="tablist" aria-label="Ảnh Đảo nổi">
+                  <button type="button" class="shot-tab" aria-selected="true" data-src="./screenshots/dynamic-island.png" data-alt="Đảo nổi Nimovay — Thu gọn &amp; Mở rộng Nhạc, Thời tiết GPS" data-i18n="c1.tab1">Nhạc &amp; Thời tiết GPS</button>
+                  <button type="button" class="shot-tab" aria-selected="false" data-src="./screenshots/notch-modes.png" data-alt="4 trang mở rộng trên Đảo nổi: AI, Google Tasks, Pomodoro &amp; Khay tệp QR" data-i18n="c1.tab2">AI, Tasks, Pomo &amp; Khay tệp</button>
+                </div>
+              </div>
+              <h3 data-i18n="c1.title">Đảo nổi 11 chế độ, Linh vật 5 tầng biểu cảm &amp; Ngủ thông minh</h3>
+              <p class="fcard-desc" data-i18n="c1.desc">Nằm gọn ở cạnh trên màn hình dạng tai thỏ SVG cong chữ S hoặc viên thuốc 999px (thu phóng 55%–150%), tự ngủ 0% tài nguyên với các trang đang tắt.</p>
+              <ul class="fcard-list">
+                <li data-i18n="c1.l1">11 trang tích hợp: Nhạc &amp; Lời đồng bộ, Hôm nay &amp; Thông báo, Thời tiết GPS (13 hiệu ứng trời), Thẻ đôi, Pomodoro, Nhắc uống nước, Khay tệp &amp; Clipboard, Việc cần làm &amp; Google Tasks, Giờ cầu nguyện, Trợ lý AI.</li>
+                <li data-i18n="c1.l2">Chế độ gọn Capsule Idle, 8 linh vật biểu cảm theo nhạc/sạc/thao tác đồng bộ đa màn, chấm báo Camera/Mic đang bật và tự ẩn khi mở app toàn màn hình.</li>
+                <li data-i18n="c1.l3">Hỗ trợ đa màn hình (notch_2..4) và tự thu gọn chiều rộng khi tắt sóng nhạc trên thanh thu gọn.</li>
+              </ul>
+            </div>
+            <div class="fcard-media">
+              <img src="./screenshots/dynamic-island.png" alt="Đảo nổi Nimovay — Thu gọn và Mở rộng Nhạc, Thời tiết GPS" data-zoom data-lb-title="Đảo nổi Nimovay — 11 Chế độ &amp; Linh vật tương tác" />
+              <span class="zoom-pill" data-i18n="ui.zoom">Phóng to</span>
+            </div>
+          </article>
+
+          <!-- 2. AI + Pomo + Shelf + Clipboard -->
+          <article class="fcard reveal" data-cats="island">
+            <div class="fcard-top">
+              <span class="fcard-tag" data-i18n="c2.tag">AI &amp; Năng suất</span>
+              <h3 data-i18n="c2.title">Trợ lý AI, Chụp cửa sổ hỏi AI, Pomodoro &amp; Khay tệp Wi-Fi QR</h3>
+              <p class="fcard-desc" data-i18n="c2.desc">Hỏi, dịch hoặc tóm tắt trực tiếp trên tai thỏ bằng khóa API riêng, đặt hẹn giờ tập trung, giữ lịch sử Clipboard thông minh và bắn tệp sang điện thoại qua QR.</p>
+              <ul class="fcard-list">
+                <li data-i18n="c2.l1">Trợ lý AI hỗ trợ Gemini / Endpoint HTTPS riêng, nút chụp nhanh cửa sổ đang mở (Alt+S), dịch thuật và tóm tắt nhanh.</li>
+                <li data-i18n="c2.l2">Đồng hồ Pomodoro (Việc / Học / Đọc / Tùy chọn) &amp; nhắc uống nước đồng bộ realtime với Widget ngoài Desktop.</li>
+                <li data-i18n="c2.l3">Khay tệp kéo thả, đổi cỡ / chuyển JPG·PNG, nén ZIP và chia sẻ tệp qua Wi-Fi LAN QR có mã token giới hạn thời gian.</li>
+                <li data-i18n="c2.l4">Clipboard lưu văn bản, mã màu #RRGGBB có ô xem trước, ảnh chụp ghim (ngân sách thumbnail 12 MiB) và tạo mã QR tại chỗ.</li>
+              </ul>
+            </div>
+            <div class="fcard-media">
+              <img src="./screenshots/notch-modes.png" alt="4 chế độ mở rộng trên Đảo nổi: Trợ lý AI, Google Tasks, Pomodoro và Khay tệp Wi-Fi QR" data-zoom data-lb-title="Trợ lý AI, Google Tasks, Pomodoro &amp; Khay tệp Wi-Fi QR" />
+              <span class="zoom-pill" data-i18n="ui.zoom">Phóng to</span>
+            </div>
+          </article>
+
+          <!-- 3. Liquid Glass Widgets -->
+          <article class="fcard reveal" data-cats="widgets">
+            <div class="fcard-top">
+              <span class="fcard-tag" data-i18n="c3.tag">Desktop Widgets · 49+ Loại</span>
+              <h3 data-i18n="c3.title">49+ Desktop Widgets, 16 Thẻ Kính lỏng &amp; Sửa hàng loạt đa màn</h3>
+              <p class="fcard-desc" data-i18n="c3.desc">Ghim các thẻ Kính lỏng 4 lớp hoặc không khung Mond/Bento nằm gọn dưới cửa sổ ứng dụng (HWND_BOTTOM), tùy chỉnh độ mờ 0%–100%.</p>
+              <ul class="fcard-list">
+                <li data-i18n="c3.l1">16 Widget Kính lỏng: Thanh 4-trong-1 glass_strip, weather_hero, Giờ cầu nguyện thiên văn offline, Ghi chú, Đĩa than Media, Vòng nước uống, Lịch ngày + 3 bố cục mẫu.</li>
+                <li data-i18n="c3.l2">33 Widget cổ điển &amp; không khung: Đồng hồ lật, Bấm giờ, Máy tính, Thanh Âm lượng/Độ sáng, Chu kỳ Mặt trời/Trăng, Đếm ngược, Thư mục, Khung ảnh, Sóng nhạc 64 cột.</li>
+                <li data-i18n="c3.l3">12 bộ phối màu 4 lớp, chọn nhiều widget đổi cỡ S/M/L/độ đậm hàng loạt có Hoàn tác, đồng bộ đa màn hình và tự dừng khi mở app toàn màn hình.</li>
+              </ul>
+            </div>
+            <div class="fcard-media">
+              <img src="./screenshots/liquid-widgets.png" alt="Bộ Desktop Widgets Kính lỏng của Nimovay" data-zoom data-lb-title="16 Widget Kính lỏng &amp; 49+ Desktop Widgets" />
+              <span class="zoom-pill" data-i18n="ui.zoom">Phóng to</span>
+            </div>
+          </article>
+
+          <!-- 4. Lunar + Google Calendar/Tasks -->
+          <article class="fcard reveal" data-cats="widgets island">
+            <div class="fcard-top">
+              <span class="fcard-tag" data-i18n="c4.tag">Lịch &amp; Đồng bộ 2 chiều</span>
+              <h3 data-i18n="c4.title">Lịch Âm/Dương Việt Nam (UTC+7) &amp; Đồng bộ Google Calendar / Tasks</h3>
+              <p class="fcard-desc" data-i18n="c4.desc">Thuật toán Lịch Âm thiên văn thuần túy múi giờ UTC+7 kết hợp đồng bộ hai chiều với Google Calendar và Google Tasks ngay trên màn hình.</p>
+              <ul class="fcard-list">
+                <li data-i18n="c4.l1">Smart Calendar hiển thị song song Dương/Âm lịch, tháng nhuận &amp; can chi; thêm/sửa/xóa sự kiện trực tiếp không khóa chuột Win32.</li>
+                <li data-i18n="c4.l2">Google Calendar tự động đồng bộ 2 chiều khi mở app, bật màn hình, mỗi 90 giây và ngay khi chỉnh sửa — kèm bộ giải xung đột phiên bản.</li>
+                <li data-i18n="c4.l3">Thêm, sửa, đặt hạn và đánh dấu hoàn thành Google Tasks ngay trên Widget Việc hôm nay hoặc Đảo nổi qua OAuth PKCE an toàn.</li>
+              </ul>
+            </div>
+            <div class="fcard-media">
+              <img src="./screenshots/lunar-google-calendar.png" alt="Widget Lịch Âm Dương Việt Nam và Google Calendar Tasks" data-zoom data-lb-title="Lịch Âm/Dương Việt Nam &amp; Google Calendar/Tasks 2 chiều" />
+              <span class="zoom-pill" data-i18n="ui.zoom">Phóng to</span>
+            </div>
+          </article>
+
+          <!-- 5. Control Center & Floating Dock -->
+          <article class="fcard reveal" data-cats="shell">
+            <div class="fcard-top">
+              <span class="fcard-tag" data-i18n="c5.tag">Trung tâm điều khiển &amp; Dock</span>
+              <h3 data-i18n="c5.title">Control Center 24 nút thật, Mixer từng app &amp; Floating Dock</h3>
+              <p class="fcard-desc" data-i18n="c5.desc">Nhấn Ctrl+Alt+C để bật Trung tâm điều khiển Kính lỏng với các công tắc phần cứng thật, Mixer âm lượng WASAPI theo ứng dụng và Thanh ứng dụng nổi.</p>
+              <ul class="fcard-list">
+                <li data-i18n="c5.l1">24 nút thật: Chọn mạng Wi-Fi, kết nối thiết bị Bluetooth âm thanh, Hotspot, Chiếu màn hình, Sáng/Tối Windows, Độ sáng WMI/DDC, Hút màu, Yên lặng Nimovay.</li>
+                <li data-i18n="c5.l2">WASAPI Per-App Audio Mixer chỉnh âm lượng &amp; tắt tiếng riêng từng ứng dụng đang phát; tùy chọn Acrylic Windows 11 thật (quickPanelNativeAcrylic).</li>
+                <li data-i18n="c5.l3">Thanh ứng dụng nổi Dock bo tròn 24px tự đọc ghim Taskbar Windows, cửa sổ đang mở, ngăn Downloads Stack, Thùng rác và cụm Wi-Fi/Pin/CPU/RAM.</li>
+              </ul>
+            </div>
+            <div class="fcard-media">
+              <img src="./screenshots/control-center-dock.png" alt="Trung tâm điều khiển Kính lỏng 24 nút và Thanh ứng dụng nổi Dock" data-zoom data-lb-title="Trung tâm điều khiển Kính lỏng &amp; Thanh ứng dụng nổi" />
+              <span class="zoom-pill" data-i18n="ui.zoom">Phóng to</span>
+            </div>
+          </article>
+
+          <!-- 6. Music Studio -->
+          <article class="fcard wide reveal" data-cats="media">
+            <div class="fcard-top">
+              <div class="fcard-badge-row">
+                <span class="fcard-tag" data-i18n="c6.tag">Âm nhạc bản địa</span>
+                <div class="fcard-tabs" role="tablist" aria-label="Ảnh Music Studio">
+                  <button type="button" class="shot-tab" aria-selected="true" data-src="./screenshots/music-studio.png" data-alt="Nimovay Music Studio — Thư viện &amp; Khám phá âm nhạc" data-i18n="c6.tab1">Thư viện &amp; Khám phá</button>
+                  <button type="button" class="shot-tab" aria-selected="false" data-src="./screenshots/music-workbench-eq.png" data-alt="Equalizer 10 dải tần và Trình phát Music Workbench" data-i18n="c6.tab2">Equalizer 10 dải &amp; Trình phát</button>
+                </div>
+              </div>
+              <h3 data-i18n="c6.title">Nimovay Music Studio Workbench, Equalizer 10 dải &amp; Lời bấm-để-tua</h3>
+              <p class="fcard-desc" data-i18n="c6.desc">Trình phát nhạc tích hợp viết bằng Rust hỗ trợ kho nhạc cá nhân, SoundCloud, cache đĩa 128 MB và tự chuyển nguồn thông minh giữa Nimovay Music và trình duyệt.</p>
+              <ul class="fcard-list">
+                <li data-i18n="c6.l1">Chế độ Auto tự chuyển điều khiển trên Đảo nổi &amp; Widget giữa Nimovay Music và YouTube/Spotify/Edge trên Windows (SMTC).</li>
+                <li data-i18n="c6.l2">Equalizer 10 dải tần (32 Hz – 16 kHz) kèm preset, chống méo tiếng Auto Headroom, nhớ vị trí Tiếp tục nghe độc lập từng bài qua khởi động lại.</li>
+                <li data-i18n="c6.l3">Tìm lời bài hát đồng bộ từng câu chuẩn xác dưới 1 giây và bấm trực tiếp vào câu hát để tua tới đúng đoạn nhạc.</li>
+              </ul>
+            </div>
+            <div class="fcard-media">
+              <img src="./screenshots/music-studio.png" alt="Giao diện Nimovay Music Studio" data-zoom data-lb-title="Nimovay Music Studio Workbench" />
+              <span class="zoom-pill" data-i18n="ui.zoom">Phóng to</span>
+            </div>
+          </article>
+
+          <!-- 7. Quick Search + App Grid + Overview -->
+          <article class="fcard reveal" data-cats="shell">
+            <div class="fcard-top">
+              <span class="fcard-tag" data-i18n="c7.tag">Tìm kiếm &amp; Đa nhiệm</span>
+              <h3 data-i18n="c7.title">Quick Search (Ctrl+1..5), Máy tính, App Grid, Overview &amp; 4 Góc nóng</h3>
+              <p class="fcard-desc" data-i18n="c7.desc">Mở Spotlight bằng Ctrl+Space để tìm ứng dụng, tệp cục bộ, gõ phép tính trực tiếp (= 2+2*8), tra Clipboard hoặc bật Lưới ứng dụng &amp; Tổng quan cửa sổ.</p>
+              <ul class="fcard-list">
+                <li data-i18n="c7.l1">5 tab chuyển nhanh bằng phím tắt: Ctrl+1 Ứng dụng · Ctrl+2 Tệp &amp; Gần đây · Ctrl+3 Hành động &amp; Tính toán · Ctrl+4 Clipboard · Ctrl+5 Việc làm.</li>
+                <li data-i18n="c7.l2">Lưới ứng dụng App Grid (Ctrl+Shift+Space) phân loại tự động và Window Overview (Ctrl+Mũi tên lên) chuyển Virtual Desktops tức thì.</li>
+                <li data-i18n="c7.l3">Chế độ Scene dọn sạch cửa sổ chỉ còn Desktop và 4 Góc nóng (Hot Corners) gán thao tác nhanh khi rê chuột.</li>
+              </ul>
+            </div>
+            <div class="fcard-media">
+              <img src="./screenshots/quick-search-overlay.png" alt="Tìm kiếm nhanh Quick Search và Lưới ứng dụng App Grid của Nimovay" data-zoom data-lb-title="Quick Search Spotlight &amp; App Grid Launchpad" />
+              <span class="zoom-pill" data-i18n="ui.zoom">Phóng to</span>
+            </div>
+          </article>
+
+          <!-- 8. Rail + Taskbar Glass + Multi-Monitor Taskbar Hide -->
+          <article class="fcard reveal" data-cats="shell system">
+            <div class="fcard-top">
+              <span class="fcard-tag" data-i18n="c8.tag">Windows Shell &amp; Taskbar</span>
+              <h3 data-i18n="c8.title">Thanh menu Side Rail, Kính Taskbar (TapHost.v3) &amp; Ẩn Taskbar an toàn</h3>
+              <p class="fcard-desc" data-i18n="c8.desc">Gắn thanh trạng thái đỉnh màn hình đọc menu của app đang mở, làm kính mờ Acrylic thật cho Taskbar Windows 11 hoặc ẩn Taskbar an toàn đa màn hình.</p>
+              <ul class="fcard-list">
+                <li data-i18n="c8.l1">Kính Taskbar bản địa (TapHost.v3 DLL) áp dụng 4 chế độ Blur / DarkGlass / Clear lên cả thanh Taskbar chính &amp; màn hình phụ, tự khôi phục sau wake.</li>
+                <li data-i18n="c8.l2">3 chế độ Ẩn Taskbar gồm "Ẩn hoàn toàn · an toàn đa màn" (không bật Auto-Hide gốc của Windows) tránh hộp thoại lỗi AppBar khi ngắt DisplayPort.</li>
+                <li data-i18n="c8.l3">Side Rail hiển thị tên &amp; menu cửa sổ foreground, trạng thái Wi-Fi/Pin/Đồng hồ cùng các nút lối tắt gán riêng trình duyệt mở link.</li>
+              </ul>
+            </div>
+            <div class="fcard-media">
+              <img src="./screenshots/rail-and-taskbar.png" alt="Side Rail và cài đặt Thanh công cụ Windows Kính Taskbar" data-zoom data-lb-title="Side Rail &amp; Kính Taskbar TapHost.v3 / Ẩn Taskbar đa màn" />
+              <span class="zoom-pill" data-i18n="ui.zoom">Phóng to</span>
+            </div>
+          </article>
+
+          <!-- 9. Video Wallpaper + Settings Dashboard + Updater -->
+          <article class="fcard wide reveal" data-cats="system">
+            <div class="fcard-top">
+              <span class="fcard-tag" data-i18n="c9.tag">Hình nền Video &amp; Hệ thống</span>
+              <h3 data-i18n="c9.title">Hình nền Video D3D11/MF dùng chung bộ giải mã, Cài đặt 8 nhóm &amp; Cập nhật ký số</h3>
+              <p class="fcard-desc" data-i18n="c9.desc">Phát hình nền Video MP4/WEBM hoặc ảnh tĩnh đa màn hình qua 1 pipeline phần cứng chung sau lớp icon desktop, đi kèm bảng Cài đặt trực quan.</p>
+              <ul class="fcard-list">
+                <li data-i18n="c9.l1">Video Wallpaper Media Foundation + D3D11 giảm ~52% CPU khi chạy 2 màn, tự tạm dừng khi tắt màn hình, tiết kiệm pin hoặc có app toàn màn hình.</li>
+                <li data-i18n="c9.l2">Hỗ trợ chọn riêng từng màn hình: dùng 4 chủ đề sẵn có, 9 bộ sưu tập chỉ widget, ảnh tĩnh (IDesktopWallpaper) hoặc video cá nhân của bạn.</li>
+                <li data-i18n="c9.l3">Cài đặt 8 nhóm + tìm kiếm không dấu tức thì, sao lưu/khôi phục 1 tệp JSON và trình cập nhật trong app kiểm chữ ký Ed25519 + SHA-256.</li>
+              </ul>
+            </div>
+            <div class="fcard-media">
+              <img src="./screenshots/settings-dashboard.png" alt="Bảng điều khiển Cài đặt 8 nhóm và Quản lý chủ đề Desktop Nimovay" data-zoom data-lb-title="Cài đặt 8 nhóm &amp; Quản lý Chủ đề / Hình nền đa màn hình" />
+              <span class="zoom-pill" data-i18n="ui.zoom">Phóng to</span>
+            </div>
+          </article>
+        </div>
       </div>
-    </footer>
+    </section>
+
+    <section class="sec" id="themes">
+      <div class="wrap">
+        <div class="sec-head reveal">
+          <span class="sec-kicker" data-i18n="thm.kicker">Chủ đề &amp; Bộ sưu tập</span>
+          <h2 data-i18n="thm.title">4 Bộ Chủ đề trọn bộ &amp; 9 Bộ sưu tập chỉ Widget</h2>
+          <p data-i18n="thm.sub">Đổi toàn bộ giao diện Desktop chỉ với một cú bấm, hoặc chỉ áp dụng bố cục widget cho từng màn hình mà vẫn giữ nguyên hình nền của bạn.</p>
+        </div>
+
+        <div class="theme-grid reveal">
+          <article class="tcard">
+            <img src="./screenshots/theme-rung-xanh.jpg" alt="Chủ đề Rừng Xanh" data-zoom data-lb-title="Chủ đề Rừng Xanh (Misty Forest)" />
+            <div class="tcard-body">
+              <h3 data-i18n="thm.t1">Rừng Xanh (Misty Forest)</h3>
+              <p data-i18n="thm.t1s">Lớp mây 3D volumetric, font WindSong &amp; sóng nhạc 64 cột.</p>
+            </div>
+          </article>
+          <article class="tcard">
+            <img src="./screenshots/theme-saiya.jpg" alt="Chủ đề Saiya Aura" data-zoom data-lb-title="Chủ đề Saiya Aura" />
+            <div class="tcard-body">
+              <h3 data-i18n="thm.t2">Saiya Aura</h3>
+              <p data-i18n="thm.t2s">Ánh sáng tương phản cao đi kèm đồng hồ, châm ngôn &amp; thẻ nhạc.</p>
+            </div>
+          </article>
+          <article class="tcard">
+            <img src="./screenshots/theme-robot.jpg" alt="Chủ đề Cyber Robot" data-zoom data-lb-title="Chủ đề Cyber Robot" />
+            <div class="tcard-body">
+              <h3 data-i18n="thm.t3">Cyber Robot</h3>
+              <p data-i18n="thm.t3s">Khối lịch ngày dọc nổi bật và bố cục tối giản gọn gàng.</p>
+            </div>
+          </article>
+          <article class="tcard">
+            <img src="./screenshots/theme-pastel-bloom.jpg" alt="Chủ đề Pastel Bloom" data-zoom data-lb-title="Chủ đề Pastel Bloom" />
+            <div class="tcard-body">
+              <h3 data-i18n="thm.t4">Pastel Bloom</h3>
+              <p data-i18n="thm.t4s">Dải màu chuyển sắc dịu mắt cùng sóng âm cong mềm mại.</p>
+            </div>
+          </article>
+        </div>
+
+        <div class="collection-strip reveal">
+          <strong data-i18n="thm.colLabel">9 Bộ sưu tập chỉ Widget (giữ hình nền gốc):</strong>
+          <div class="collection-pills">
+            <span class="pill">Liquid Glass Trio</span>
+            <span class="pill">Liquid Bento Grid</span>
+            <span class="pill">Liquid Glass Strip</span>
+            <span class="pill">Mond Cinema</span>
+            <span class="pill">Chill Lofi</span>
+            <span class="pill">Bento Focus</span>
+            <span class="pill">Lunar Workspace</span>
+            <span class="pill">Minimal Clock</span>
+            <span class="pill">Creator Desk</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="sec" id="performance">
+      <div class="wrap">
+        <div class="sec-head reveal">
+          <span class="sec-kicker" data-i18n="perf.kicker">Đo kiểm thực tế</span>
+          <h2 data-i18n="perf.title">Đẹp nhưng luôn nhẹ máy và tiết kiệm điện.</h2>
+          <p data-i18n="perf.sub">Số liệu đo toàn cây tiến trình (bao gồm cả WebView2) trên Intel Core i5-12450HX · 20 GB RAM · Intel UHD + RTX 3050 6GB · Windows 11 Build 26300.</p>
+        </div>
+
+        <div class="kpi-grid reveal">
+          <div class="kpi">
+            <strong>~0.3–0.5%</strong>
+            <span data-i18n="perf.k1">CPU khi nghỉ / Ảnh tĩnh</span>
+          </div>
+          <div class="kpi">
+            <strong>~0.08%</strong>
+            <span data-i18n="perf.k2">CPU khi chơi Game toàn màn hình</span>
+          </div>
+          <div class="kpi">
+            <strong>-52% CPU</strong>
+            <span data-i18n="perf.k3">Nhờ bộ giải mã Video dùng chung</span>
+          </div>
+          <div class="kpi">
+            <strong>~1.25%</strong>
+            <span data-i18n="perf.k4">CPU TB khi chạy 2 màn + Video sống</span>
+          </div>
+        </div>
+
+        <div class="table-card reveal">
+          <table>
+            <thead>
+              <tr>
+                <th data-i18n="perf.th1">Chế độ hoạt động</th>
+                <th data-i18n="perf.th2">CPU Hệ thống</th>
+                <th data-i18n="perf.th3">RAM (PrivBytes / WS)</th>
+                <th data-i18n="perf.th4">VRAM &amp; GPU Engine</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td data-i18n="perf.r1m">Chế độ nghỉ / Ảnh tĩnh (Đảo nổi + Widgets)</td>
+                <td><code>~0.3% – 0.5%</code></td>
+                <td><code>~196 – 225 MB</code></td>
+                <td><code>~20 MB</code> · VideoDecode 0%</td>
+              </tr>
+              <tr>
+                <td data-i18n="perf.r2m">Đang phát nhạc (Nimovay Music bản địa)</td>
+                <td><code>~0.6%</code> (0.2% khi dừng)</td>
+                <td><code>~200 – 240 MB</code></td>
+                <td><code>~20 MB</code> · VideoDecode 0%</td>
+              </tr>
+              <tr>
+                <td data-i18n="perf.r3m">Giải mã Video 1080p (1 màn hình, 30 FPS)</td>
+                <td><code>~0.43%</code></td>
+                <td><code>~132 MB</code></td>
+                <td><code>~56 MB</code> · VideoDecode ~8.9%</td>
+              </tr>
+              <tr>
+                <td data-i18n="perf.r4m">Video 1080p 2 màn hình (Shared Decoder)</td>
+                <td><code>~0.47%</code> (-52% CPU)</td>
+                <td><code>~152 MB</code> (đỉnh 212 MB)</td>
+                <td data-i18n="perf.r4g">Dùng chung texture D3D11 · Giải mã phần cứng</td>
+              </tr>
+              <tr>
+                <td data-i18n="perf.r5m">Chạy đầy đủ 2 màn (Đảo nổi + Widgets + Video · 9 tiến trình)</td>
+                <td><code>~1.25% TB</code></td>
+                <td><code>~512 MB PB / ~484 MB WS</code></td>
+                <td><code>~188 MB Ded / ~54 MB Shared</code></td>
+              </tr>
+              <tr>
+                <td data-i18n="perf.r6m">Chơi Game / Mở app toàn màn hình</td>
+                <td><code>~0.08%</code></td>
+                <td data-i18n="perf.r6c">Tạm dừng Video &amp; WASAPI</td>
+                <td>VideoDecode <code>0%</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="sec" id="shortcuts">
+      <div class="wrap">
+        <div class="sec-head reveal">
+          <span class="sec-kicker" data-i18n="kbd.kicker">Phím tắt toàn cục</span>
+          <h2 data-i18n="kbd.title">Thao tác tức thì ở bất kỳ đâu trên Windows.</h2>
+        </div>
+
+        <div class="shortcut-grid reveal">
+          <div class="kcard">
+            <div class="kbd-row"><kbd>Ctrl</kbd> + <kbd>Space</kbd></div>
+            <p data-i18n="kbd.s1">Bật/tắt Quick Search (Ứng dụng, Tệp, Tính toán, Clipboard, Việc làm)</p>
+          </div>
+          <div class="kcard">
+            <div class="kbd-row"><kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>C</kbd></div>
+            <p data-i18n="kbd.s2">Mở Trung tâm điều khiển Kính lỏng (24 nút &amp; Mixer WASAPI)</p>
+          </div>
+          <div class="kcard">
+            <div class="kbd-row"><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd></div>
+            <p data-i18n="kbd.s3">Mở Lưới ứng dụng App Grid Launchpad</p>
+          </div>
+          <div class="kcard">
+            <div class="kbd-row"><kbd>Ctrl</kbd> + <kbd>Up</kbd></div>
+            <p data-i18n="kbd.s4">Mở Tổng quan cửa sổ (Window Overview &amp; Virtual Desktops)</p>
+          </div>
+          <div class="kcard">
+            <div class="kbd-row"><kbd>Alt</kbd> + <kbd>C</kbd> · <kbd>Alt</kbd> + <kbd>S</kbd></div>
+            <p data-i18n="kbd.s5">Hút màu màn hình (chép HEX/RGB) · Chụp cửa sổ hiện tại gửi AI</p>
+          </div>
+          <div class="kcard">
+            <div class="kbd-row"><kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>N</kbd> · <kbd>Alt</kbd> + <kbd>Space</kbd></div>
+            <p data-i18n="kbd.s6">Thêm nhanh Việc cần làm · Mở thẳng Trợ lý AI trên Đảo nổi</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="sec" id="privacy">
+      <div class="wrap">
+        <div class="sec-head reveal">
+          <span class="sec-kicker" data-i18n="priv.kicker">Bảo mật &amp; Quyền riêng tư</span>
+          <h2 data-i18n="priv.title">Ưu tiên máy cục bộ. Đã kiểm toán. Mã nguồn mở.</h2>
+          <p data-i18n="priv.sub">Nimovay chạy trực tiếp trên PC Windows của bạn, không có máy chủ thu thập dữ liệu hay yêu cầu tài khoản bắt buộc.</p>
+        </div>
+
+        <div class="privacy-grid reveal">
+          <article class="pcard">
+            <h3 data-i18n="priv.p1t">Mã hóa Windows DPAPI</h3>
+            <p data-i18n="priv.p1d">Token OAuth và khóa API riêng được mã hóa trên ổ cứng cục bộ bằng Windows DPAPI.</p>
+          </article>
+          <article class="pcard">
+            <h3 data-i18n="priv.p2t">Khóa chặt CSP &amp; Quyền IPC</h3>
+            <p data-i18n="priv.p2d">Chặn eval động, phân quyền từng cửa sổ theo danh sách IPC, chống SSRF DNS rebinding &amp; LOLBins.</p>
+          </article>
+          <article class="pcard">
+            <h3 data-i18n="priv.p3t">OAuth PKCE S256</h3>
+            <p data-i18n="priv.p3d">Đăng nhập Google dùng PKCE S256 qua loopback 127.0.0.1 chỉ khi bạn chủ động bấm Kết nối.</p>
+          </article>
+          <article class="pcard">
+            <h3 data-i18n="priv.p4t">Giấy phép GPL-3.0-only</h3>
+            <p data-i18n="priv.p4d">Toàn bộ mã nguồn Rust, JavaScript và ghi công bên thứ ba (MotlySCL &amp; TapHost) đều công khai.</p>
+          </article>
+        </div>
+
+        <div class="oauth-box reveal">
+          <h3 data-i18n="priv.gTitle">Minh bạch: Cách Nimovay sử dụng Dữ liệu Người dùng Google (Tùy chọn)</h3>
+          <p data-i18n="priv.gIntro">Việc kết nối tài khoản Google là hoàn toàn tùy chọn. Khi bạn chủ động bấm Đăng nhập với Google trong Cài đặt &rarr; Công việc &amp; Lịch:</p>
+          <ul>
+            <li><code>https://www.googleapis.com/auth/tasks</code> — <span data-i18n="priv.gL1">chỉ dùng để đồng bộ 2 chiều công việc của chính bạn giữa Windows Desktop và Google Tasks.</span></li>
+            <li><code>https://www.googleapis.com/auth/userinfo.email</code> — <span data-i18n="priv.gL3">chỉ dùng để hiển thị địa chỉ email đang liên kết ngay trong phần Cài đặt.</span></li>
+            <li><code>https://www.googleapis.com/auth/calendar</code> — <span data-i18n="priv.gL2">chỉ được yêu cầu khi bạn bật đồng bộ Google Calendar hai chiều.</span></li>
+            <li data-i18n="priv.gL4">Token chỉ nằm dạng mã hóa DPAPI trên thiết bị của bạn và có thể ngắt kết nối bất cứ lúc nào. Nếu đăng nhập SoundCloud trong mục Âm nhạc, luồng xác thực đi qua máy chủ trung gian motlysuana.org.</li>
+          </ul>
+          <p style="margin-top: 14px; display: flex; gap: 18px; flex-wrap: wrap;">
+            <a href="./privacy.html" data-i18n="priv.btnPriv">Xem Chính sách Quyền riêng tư</a>
+            <a href="./terms.html" data-i18n="priv.btnTerms">Điều khoản Dịch vụ</a>
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap" id="download">
+      <div class="dl-banner reveal">
+        <h2 data-i18n="dl.title">Sẵn sàng cho Windows 10 &amp; 11.</h2>
+        <p data-i18n="dl.sub">Chọn bộ cài NSIS để tích hợp đầy đủ Start Menu và DLL Kính Taskbar, hoặc tải bản Portable chạy ngay chỉ với một tệp duy nhất.</p>
+        <div class="hero-actions">
+          <a class="btn primary" href="https://github.com/ThanhDuy-Dev2006/Nimovay-Island/releases/latest/download/Nimovay_1.0.1_x64-setup.exe">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 4v11M7 10l5 5 5-5M5 20h14" />
+            </svg>
+            <span class="btn-stack">
+              <small>NSIS Setup · x64</small>
+              <span data-i18n="hero.dlSetupMain">Tải Setup Windows (.exe)</span>
+            </span>
+          </a>
+          <a class="btn" href="https://github.com/ThanhDuy-Dev2006/Nimovay-Island/releases/latest/download/Nimovay.exe">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="4" y="4" width="16" height="16" rx="3" />
+              <path d="M9 12h6M12 9v6" />
+            </svg>
+            <span class="btn-stack">
+              <small>Portable · x64</small>
+              <span data-i18n="hero.dlPortMain">Bản Portable (.exe)</span>
+            </span>
+          </a>
+        </div>
+        <div class="note-box" data-i18n="dl.note">
+          Bản mã nguồn mở chưa ký số thương mại: nếu Windows SmartScreen hiện cảnh báo lần đầu mở bộ cài, hãy bấm More info &rarr; Run anyway. Bạn cũng có thể tự biên dịch từ mã nguồn GitHub.
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="wrap">
+    <div>
+      <div data-i18n="foot.desc">Nimovay — Ứng dụng đồng hành Desktop Windows mã nguồn mở (GPL-3.0-only). Xây dựng trên Tauri v2, Rust &amp; Win32.</div>
+      <div style="margin-top: 4px;" data-i18n="foot.credit">Phân hệ âm nhạc tham khảo từ MotlySCL (Motlysuana).</div>
+    </div>
+    <div class="foot-links">
+      <a href="https://github.com/ThanhDuy-Dev2006/Nimovay-Island" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <a href="https://github.com/ThanhDuy-Dev2006/Nimovay-Island/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+      <a href="https://github.com/ThanhDuy-Dev2006/Nimovay-Island/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+      <a href="./privacy.html" data-i18n="nav.privacy">Quyền riêng tư</a>
+      <a href="./terms.html" data-i18n="priv.btnTerms">Điều khoản Dịch vụ</a>
+    </div>
+  </footer>
+
+  <div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-labelledby="lbTitle">
+    <div class="lb-inner">
+      <div class="lb-bar">
+        <p class="lb-title" id="lbTitle">Nimovay</p>
+        <div class="lb-ctrls">
+          <button type="button" class="lb-btn" id="lbPrev" aria-label="Ảnh trước">&larr;</button>
+          <button type="button" class="lb-btn" id="lbNext" aria-label="Ảnh tiếp theo">&rarr;</button>
+          <button type="button" class="lb-btn" id="lbClose">Esc</button>
+        </div>
+      </div>
+      <img class="lb-img" id="lbImg" src="" alt="" />
+    </div>
   </div>
+
+  <script src="./site.js"></script>
 </body>
 </html>
