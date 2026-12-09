@@ -7,12 +7,13 @@
 **Đảo nổi, Widget Kính lỏng, Lịch Âm/Google Calendar, Trình phát nhạc bản địa & Shell Windows 10 / 11**
 
 [![Phiên bản](https://img.shields.io/badge/phi%C3%AAn%20b%E1%BA%A3n-1.0.1-0a84ff?style=for-the-badge)](https://github.com/ThanhDuy-Dev2006/Nimovay-Island/releases/tag/v1.0.1)
+[![Trang giới thiệu](https://img.shields.io/badge/Trang%20gi%E1%BB%9Bi%20thi%E1%BB%87u-Xem%20t%C3%ADnh%20n%C4%83ng-10b981?style=for-the-badge)](https://thanhduy-dev2006.github.io/Nimovay-Island/)
 [![Nền tảng](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078d4?style=for-the-badge&logo=windows)](https://github.com/ThanhDuy-Dev2006/Nimovay-Island)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-ffc131?style=for-the-badge&logo=tauri&logoColor=111)](https://v2.tauri.app/)
 [![Giấy phép](https://img.shields.io/badge/Gi%E1%BA%A5y%20ph%C3%A9p-GPL--3.0--only-6366f1?style=for-the-badge)](LICENSE)
 
 <p>
-  <a href="README.md">English</a> &nbsp;·&nbsp; <strong>Tiếng Việt</strong>
+  <a href="README.md">English</a> &nbsp;·&nbsp; <strong>Tiếng Việt</strong> &nbsp;·&nbsp; <a href="https://thanhduy-dev2006.github.io/Nimovay-Island/"><strong>Trang giới thiệu sản phẩm</strong></a>
 </p>
 
 <br />
