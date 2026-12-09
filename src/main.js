@@ -169,6 +169,8 @@ let todoReminderTimer = null;
 let weatherPollTimer = null;
 let calendarAgendaTimer = null;
 let googleTasksAutoSyncTimer = null;
+let islandSettingsLoaded = false;
+let deletedGoogleIdsLoaded = false;
 let aiUiInitialized = false;
 let lastNotchDemandState = null;
 let pendingWaterToast = "";
@@ -487,13 +489,21 @@ let todoList = [
 ];
 
 let pendingDeletedGoogleIds = [];
-try {
-  const rawDel = localStorage.getItem("island_gtasks_deleted");
-  if (rawDel) {
-    const parsedDel = JSON.parse(rawDel);
-    if (Array.isArray(parsedDel)) pendingDeletedGoogleIds = parsedDel.filter(Boolean);
-  }
-} catch (_) {}
+function cleanupLegacyDeletedQueueLocalStorage() {
+  try {
+    const rawDel = localStorage.getItem("island_gtasks_deleted");
+    if (rawDel !== null) {
+      const parsedDel = JSON.parse(rawDel);
+      if (Array.isArray(parsedDel)) {
+        for (const id of parsedDel) {
+          if (id && !pendingDeletedGoogleIds.includes(id)) pendingDeletedGoogleIds.push(id);
+        }
+      }
+      localStorage.removeItem("island_gtasks_deleted");
+    }
+  } catch (_) {}
+}
+cleanupLegacyDeletedQueueLocalStorage();
 let googleTasksStatus = {
   connected: false,
   email: "",
@@ -1595,7 +1605,7 @@ function renderCapsuleState() {
 
 document.getElementById("btnCapsuleJoin")?.addEventListener("click", (e) => {
   e.stopPropagation();
-  if (activeCapsuleMeetingLink) {
+  if (isSafeExternalHttpUrl(activeCapsuleMeetingLink)) {
     playTone("tick");
     invoke("open_path_in_explorer", { path: activeCapsuleMeetingLink }).catch(() => {});
   }
@@ -3844,7 +3854,7 @@ function syncMainTimersAndDemand() {
   }
 
   // 8. 20000ms todo schedule reminder: ngủ hoàn toàn khi tắt trang Việc cần làm hoặc ẩn/fullscreen
-  const needTodoReminder = myWindowLabel === "main" && !hiddenOrFs && shouldRunNotchTodoReminders();
+  const needTodoReminder = islandSettingsLoaded && myWindowLabel === "main" && !hiddenOrFs && shouldRunNotchTodoReminders();
   if (needTodoReminder) {
     if (!todoReminderTimer && typeof checkTodoScheduleReminders === "function") {
       todoReminderTimer = setInterval(checkTodoScheduleReminders, 20000);
@@ -3856,6 +3866,7 @@ function syncMainTimersAndDemand() {
 
   // 8b. Google Tasks nền (180s): chỉ chạy khi trang Việc cần làm hoặc Desktop Widgets bật và đã kết nối
   const needGoogleTasksBg =
+    islandSettingsLoaded &&
     myWindowLabel === "main" &&
     !hiddenOrFs &&
     !!googleTasksStatus?.connected &&
@@ -3874,7 +3885,7 @@ function syncMainTimersAndDemand() {
   }
 
   // 8c. Thời tiết nền (20 phút): chỉ chạy khi trang Thời tiết / Desktop Widgets / Thẻ thời tiết bật
-  const needWeatherBg = myWindowLabel === "main" && !hiddenOrFs && shouldRunWeatherFetch();
+  const needWeatherBg = islandSettingsLoaded && myWindowLabel === "main" && !hiddenOrFs && shouldRunWeatherFetch();
   if (needWeatherBg) {
     if (!weatherPollTimer && typeof fetchWeatherLive === "function") {
       weatherPollTimer = setInterval(() => {
@@ -3889,7 +3900,7 @@ function syncMainTimersAndDemand() {
   }
 
   // 8d. Lịch hôm nay nền (5 phút): chỉ chạy khi trang Hôm nay bật
-  const needCalendarBg = myWindowLabel === "main" && !hiddenOrFs && shouldRunNotchCalendar();
+  const needCalendarBg = islandSettingsLoaded && myWindowLabel === "main" && !hiddenOrFs && shouldRunNotchCalendar();
   if (needCalendarBg) {
     if (!calendarAgendaTimer && typeof fetchCalendarAgenda === "function") {
       calendarAgendaTimer = setInterval(() => {
@@ -6420,7 +6431,10 @@ function updateWaterStatusLine(customToast = "") {
   if (!statusLine) return;
 
   if (customToast) {
-    statusLine.innerHTML = `<b style="color:#56c8ff">${customToast}</b>`;
+    const b = document.createElement("b");
+    b.style.color = "#56c8ff";
+    b.textContent = String(customToast);
+    statusLine.replaceChildren(b);
     return;
   }
 
@@ -6787,6 +6801,25 @@ function sanitizeImageDataUrl(val, maxLen = 2 * 1024 * 1024) {
   return /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(s) ? s : "";
 }
 
+function safeAssign(target, src) {
+  if (!target || typeof target !== "object" || !src || typeof src !== "object") return target;
+  for (const k of Object.keys(src)) {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    target[k] = src[k];
+  }
+  return target;
+}
+
+function isSafeExternalHttpUrl(url) {
+  if (typeof url !== "string") return false;
+  try {
+    const u = new URL(url.trim());
+    return u.protocol === "https:" || u.protocol === "http:";
+  } catch (_) {
+    return false;
+  }
+}
+
 function openQrOverlay({ mode, title, sub, qrSvg, url, totalFiles = 0 }) {
   const ov = document.getElementById("shelfQrOverlay");
   if (!ov) return;
@@ -6928,10 +6961,12 @@ function renderClipboardImagesShelf() {
   clipboardImages.forEach((img) => {
     const card = document.createElement("div");
     card.className = "sh-clip-img-card" + (img.pinned ? " pinned" : "");
-    card.title = `Ảnh ${img.w}×${img.h} · Bấm để sao chép lại vào Clipboard`;
+    const imgW = Math.round(Number(img.w) || 0);
+    const imgH = Math.round(Number(img.h) || 0);
+    card.title = `Ảnh ${imgW}×${imgH} · Bấm để sao chép lại vào Clipboard`;
     const pinSvg = `<span class="ux-ico" aria-hidden="true"><svg width="10" height="10" viewBox="0 0 24 24" fill="${img.pinned ? "currentColor" : "none"}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${UX_ICONS.star}</svg></span>`;
     card.innerHTML = `
-      <span class="sh-clip-img-meta">${img.w}×${img.h}</span>
+      <span class="sh-clip-img-meta">${imgW}×${imgH}</span>
       <div class="sh-clip-img-acts">
         <button type="button" class="sh-clip-img-btn pin" title="${img.pinned ? "Bỏ ghim" : "Ghim ảnh"}">${pinSvg}</button>
         <button type="button" class="sh-clip-img-btn del" title="Xóa ảnh">×</button>
@@ -7517,8 +7552,12 @@ function parseTodoSchedule(rawText) {
 
 function savePendingDeletedGoogleIds() {
   try {
-    localStorage.setItem("island_gtasks_deleted", JSON.stringify(pendingDeletedGoogleIds));
+    localStorage.removeItem("island_gtasks_deleted");
   } catch (_) {}
+  invoke("save_data_file", {
+    filename: "gtasks_deleted.txt",
+    content: JSON.stringify(pendingDeletedGoogleIds)
+  }).catch(() => {});
 }
 
 function queueGoogleTaskDelete(item) {
@@ -7653,7 +7692,8 @@ document.getElementById("btnTodoGoogleSync")?.addEventListener("click", async (e
     if (isGoogleTasksSyncing) return;
     const customCid = String(settings.googleClientId || "").trim();
     const customCsec = String(settings.googleClientSecret || "").trim();
-    if (!googleTasksStatus.has_default_creds && !googleTasksStatus.client_id && (!customCid || !customCsec)) {
+    const hasSavedCustomCreds = Boolean(googleTasksStatus.has_custom_secret && (customCid || googleTasksStatus.client_id));
+    if (!googleTasksStatus.has_default_creds && !hasSavedCustomCreds && (!customCid || !customCsec)) {
       showPetBubble("Cần nạp client_secret.json trong Cài đặt → Lịch, Việc & Sức khỏe để liên kết Google Tasks");
       invoke("open_settings_window").catch(() => {});
       return;
@@ -7746,7 +7786,7 @@ function renderTodo(force = false) {
     row.querySelector(".todo-join-btn")?.addEventListener("click", (e) => {
       e.stopPropagation();
       playTone("tick");
-      if (parsed.meetingUrl) {
+      if (isSafeExternalHttpUrl(parsed.meetingUrl)) {
         invoke("open_path_in_explorer", { path: parsed.meetingUrl }).catch(() => {});
       }
     });
@@ -8541,8 +8581,11 @@ function buildWeatherSyncSnapshot() {
 }
 
 function scrubSettingsForBroadcast(src) {
-  const copy = Object.assign({}, src || {});
+  const copy = safeAssign({}, src || {});
+  delete copy.geminiApiKey;
   delete copy.aiApiKey;
+  delete copy.aiKey;
+  delete copy.aiEndpoint;
   delete copy.googleClientSecret;
   return copy;
 }
@@ -8685,7 +8728,7 @@ document.getElementById("btnQuitIsland")?.addEventListener("click", (e) => {
 // Lắng nghe sự kiện đồng bộ từ Cửa sổ Cài đặt Nimovay (Settings window) và từ Rust backend (0ms)
 listen("island-settings", (e) => {
   if (e.payload?.settings) {
-    Object.assign(settings, e.payload.settings);
+    safeAssign(settings, e.payload.settings);
     applySettingsUI(e.payload?.changed || "");
   }
 }).catch(() => {});
@@ -8757,16 +8800,23 @@ listen("island-file-changed", async (e) => {
     _markUnloaded("ai");
     return;
   }
-  let content = e.payload?.content;
-  if (typeof content !== "string" || content === "") {
-    content = await invoke("load_data_file", { filename: fn }).catch(() => "");
-  }
+  const _assign = typeof safeAssign === "function"
+    ? safeAssign
+    : (t, s) => {
+      if (!t || typeof t !== "object" || !s || typeof s !== "object") return t;
+      for (const k of Object.keys(s)) {
+        if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+        t[k] = s[k];
+      }
+      return t;
+    };
+  const content = await invoke("load_data_file", { filename: fn }).catch(() => "");
   if (!content) return;
   try {
     if (fn === "settings.txt") {
       const parsed = JSON.parse(content);
       const changedLyrics = parsed.lyrics !== settings.lyrics ? "lyrics" : "";
-      Object.assign(settings, parsed);
+      _assign(settings, parsed);
       applySettingsUI(changedLyrics);
     } else if (fn === "water.txt") {
       const parsed = JSON.parse(content);
@@ -8810,7 +8860,7 @@ listen("island-file-changed", async (e) => {
     } else if (fn === "focus.txt") {
       const parsed = JSON.parse(content);
       if (parsed && typeof parsed === "object") {
-        Object.assign(focusData, parsed);
+        _assign(focusData, parsed);
         if (parsed.category && FOCUS_CATEGORIES[parsed.category]) {
           applyPomoCategory(parsed.category, false);
         }
@@ -8868,7 +8918,7 @@ listen("island-file-changed", async (e) => {
     } else if (fn === "weather.txt") {
       const parsed = JSON.parse(content);
       if (parsed && typeof parsed === "object") {
-        Object.assign(weatherData, parsed);
+        _assign(weatherData, parsed);
         if (typeof renderWeatherPage === "function") renderWeatherPage();
         if (typeof renderWidgetsPage === "function") renderWidgetsPage();
       }
@@ -9044,9 +9094,12 @@ function renderAiAttachments() {
     const chip = document.createElement("div");
     chip.className = `ai-attachment-chip ${att.type === "image" ? "is-img" : ""}`;
     if (att.type === "image") {
-      const img = document.createElement("img");
-      img.src = att.dataUrl;
-      chip.appendChild(img);
+      const safeSrc = sanitizeImageDataUrl(att.dataUrl);
+      if (safeSrc) {
+        const img = document.createElement("img");
+        img.src = safeSrc;
+        chip.appendChild(img);
+      }
     } else {
       const ico = document.createElement("span");
       ico.innerHTML = uxIcon("file", 11);
@@ -9081,11 +9134,13 @@ function addFileToAiAttachments(file) {
   if (isImg) {
     const reader = new FileReader();
     reader.onload = (ev) => {
+      const safeDataUrl = sanitizeImageDataUrl(ev.target.result);
+      if (!safeDataUrl) return;
       aiAttachments.push({
         type: "image",
         name: file.name || "Ảnh",
         size: sizeKb,
-        dataUrl: ev.target.result
+        dataUrl: safeDataUrl
       });
       renderAiAttachments();
       showPetBubble(`Đã nhận ảnh: ${file.name || "Ảnh"}`);
@@ -9423,8 +9478,10 @@ async function sendAiPrompt(customText = "") {
     const imgsWrap = document.createElement("div");
     imgsWrap.className = "ai-msg-imgs";
     imgAtts.forEach(img => {
+      const safeSrc = sanitizeImageDataUrl(img.dataUrl);
+      if (!safeSrc) return;
       const im = document.createElement("img");
-      im.src = img.dataUrl;
+      im.src = safeSrc;
       im.className = "ai-msg-thumb";
       im.title = img.name;
       imgsWrap.appendChild(im);
@@ -10059,7 +10116,9 @@ function renderTodayPage(force = false) {
         row.querySelector(".today-agenda-join")?.addEventListener("click", (e) => {
           e.stopPropagation();
           playTone("tick");
-          invoke("open_path_in_explorer", { path: ev.link }).catch(() => {});
+          if (isSafeExternalHttpUrl(ev.link)) {
+            invoke("open_path_in_explorer", { path: ev.link }).catch(() => {});
+          }
         });
         agendaEl.appendChild(row);
       });
@@ -10102,7 +10161,7 @@ function renderTodayPage(force = false) {
       row.querySelector(".todo-join-btn")?.addEventListener("click", (e) => {
         e.stopPropagation();
         playTone("tick");
-        if (item.parsed.meetingUrl) {
+        if (isSafeExternalHttpUrl(item.parsed.meetingUrl)) {
           invoke("open_path_in_explorer", { path: item.parsed.meetingUrl }).catch(() => {});
         }
       });
@@ -10318,7 +10377,7 @@ function buildWidgetHTML(type, side) {
             <span class="nw-wth-temp">${tStr}</span>
           </div>
           <div class="nw-wth-cond">${escapeHtml(wInfo.desc)}</div>
-          <div class="nw-sub-line">C:${formatTempVal(weatherData.highC, false)} T:${formatTempVal(weatherData.lowC, false)} · Ẩm <b>${weatherData.humidity}%</b></div>
+          <div class="nw-sub-line">C:${formatTempVal(weatherData.highC, false)} T:${formatTempVal(weatherData.lowC, false)} · Ẩm <b>${Math.round(Number(weatherData.humidity) || 0)}%</b></div>
         </div>
         <svg class="nw-wth-spark" viewBox="0 0 78 42">
           <defs>
@@ -10389,7 +10448,7 @@ function buildWidgetHTML(type, side) {
     return `
       <div class="nw-hdr"><span>FOCUS · ${timeStr} HÔM NAY</span>${switchBtnHtml}</div>
       <div class="nw-bars-7">${bars}</div>
-      <div class="nw-sub-line"><b>${sess} phiên</b> hôm nay · Vòng <b>${curRound}/4</b></div>
+      <div class="nw-sub-line"><b>${Math.round(Number(sess) || 0)} phiên</b> hôm nay · Vòng <b>${curRound}/4</b></div>
     `;
   }
 
@@ -11255,7 +11314,7 @@ document.getElementById("btnWthRefresh")?.addEventListener("click", (e) => {
 listen("island-google-tasks-auth", (e) => {
   if (e?.payload) {
     const wasConn = !!googleTasksStatus.connected;
-    googleTasksStatus = Object.assign({}, googleTasksStatus, e.payload);
+    googleTasksStatus = safeAssign(safeAssign({}, googleTasksStatus), e.payload);
     updateGoogleSyncBadgeUI();
     if (!wasConn && googleTasksStatus.connected && myWindowLabel === "main" && shouldRunGoogleTasksAutoSync()) {
       syncGoogleTasksNow(true);
@@ -11298,7 +11357,7 @@ function applyParsedFocusState(rawFocus) {
     if (rawFocus && rawFocus.trim().startsWith("{")) {
       const parsed = JSON.parse(rawFocus);
       if (parsed && typeof parsed === "object") {
-        Object.assign(focusData, parsed);
+        safeAssign(focusData, parsed);
         if (focusData.date !== todayIsoKey()) {
           focusData.date = todayIsoKey();
           focusData.minutesToday = 0;
@@ -11406,7 +11465,7 @@ const ensureWeatherDataLoaded = () => ensureFeatureData("weather", "weather.txt"
     if (raw && raw.trim().startsWith("{")) {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === "object") {
-        Object.assign(weatherData, parsed);
+        safeAssign(weatherData, parsed);
       }
     }
   } catch (_) {}
@@ -11463,7 +11522,26 @@ async function wakeNotchWaterFeature() {
   renderWaterUI();
 }
 
+async function ensureDeletedGoogleIdsLoaded() {
+  if (deletedGoogleIdsLoaded) return;
+  deletedGoogleIdsLoaded = true;
+  try {
+    const rawDelFile = await invoke("load_data_file", { filename: "gtasks_deleted.txt" }).catch(() => "");
+    if (rawDelFile && rawDelFile.trim()) {
+      const parsedDel = JSON.parse(rawDelFile);
+      if (Array.isArray(parsedDel)) {
+        for (const id of parsedDel) {
+          if (id && !pendingDeletedGoogleIds.includes(id)) pendingDeletedGoogleIds.push(id);
+        }
+      }
+    } else if (pendingDeletedGoogleIds.length > 0) {
+      savePendingDeletedGoogleIds();
+    }
+  } catch (_) {}
+}
+
 async function wakeNotchTodoFeature() {
+  await ensureDeletedGoogleIdsLoaded();
   await ensureTodoDataLoaded();
   if (!shouldRunNotchTodoReminders()) return;
   renderTodo();
@@ -11481,7 +11559,7 @@ async function wakeNotchTodoFeature() {
     const rawSet = await invoke("load_data_file", { filename: "settings.txt" });
     if (rawSet) {
       const loaded = JSON.parse(rawSet);
-      Object.assign(settings, loaded);
+      safeAssign(settings, loaded);
       if (!loaded.petType) {
         settings.petType = "island";
         settings.restStyle = "both";
@@ -11540,6 +11618,7 @@ async function wakeNotchTodoFeature() {
       settings._v127AutoGpsAndAiMigrated = true;
     }
   } catch (_) {}
+  islandSettingsLoaded = true;
 
   try {
     const auto = await invoke("get_autostart_status");
@@ -11574,7 +11653,7 @@ async function wakeNotchTodoFeature() {
 
   await Promise.all([
     needWaterInit ? ensureWaterDataLoaded() : Promise.resolve(),
-    needTodoInit ? ensureTodoDataLoaded() : Promise.resolve(),
+    needTodoInit ? ensureDeletedGoogleIdsLoaded().then(() => ensureTodoDataLoaded()) : Promise.resolve(),
     needShelfInit ? ensureShelfDataLoaded() : Promise.resolve(),
     needClipInit ? ensureClipTextDataLoaded() : Promise.resolve(),
     needAiInit ? ensureAiDataLoaded() : Promise.resolve(),

@@ -204,7 +204,17 @@ static bool IsExplorerPid(DWORD pid) noexcept {
     CloseHandle(process);
     if (!ok || length == 0) return false;
     image.resize(length);
-    return Lower(std::move(image)).ends_with(L"\\explorer.exe");
+
+    wchar_t winDirBuf[MAX_PATH + 1]{};
+    UINT winLen = GetWindowsDirectoryW(winDirBuf, MAX_PATH + 1);
+    if (winLen == 0 || winLen > MAX_PATH) return false;
+    std::wstring expected(winDirBuf, winLen);
+    if (!expected.empty() && expected.back() != L'\\' && expected.back() != L'/') {
+        expected.push_back(L'\\');
+    }
+    expected += L"explorer.exe";
+
+    return Lower(std::move(image)) == Lower(std::move(expected));
 }
 
 static bool IsTransparencyEnabled() noexcept {
@@ -477,7 +487,7 @@ struct Context {
     HANDLE ownerProcess{nullptr};
     HANDLE ownerWait{nullptr};
     bool writing{false};
-    bool unloading{false};
+    std::atomic<bool> unloading{false};
     std::shared_ptr<SharedState> shared;
     std::map<InstanceHandle, Entry> entries;
     std::map<InstanceHandle, PendingShape> pendingShapes;
@@ -639,7 +649,7 @@ struct Context {
     }
 
     HRESULT Apply(ApplyStats* outStats = nullptr) noexcept {
-        if (writing || unloading) return S_OK;
+        if (writing || unloading.load(std::memory_order_acquire)) return S_OK;
         writing = true;
         HRESULT result = S_OK;
 
@@ -791,8 +801,7 @@ struct Context {
     }
 
     void CleanupOnUiThread() noexcept {
-        if (unloading) return;
-        unloading = true;
+        if (unloading.exchange(true, std::memory_order_acq_rel)) return;
         writing = true;
         for (auto& [_, e] : entries) {
             try {
@@ -937,7 +946,7 @@ static LRESULT CALLBACK HostProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) noexcep
 
     if (msg == WM_TIMER && wp == Context::ReapplyTimerId) {
         KillTimer(w, Context::ReapplyTimerId);
-        if (ctx->hasConfig && !ctx->unloading) {
+        if (ctx->hasConfig && !ctx->unloading.load(std::memory_order_acquire)) {
             ctx->Apply();
         }
         return 0;
@@ -1024,7 +1033,7 @@ struct Watcher : implements<Watcher, IVisualTreeServiceCallback2, non_agile> {
         std::weak_ptr<Context> weakCtx = ctx;
         auto onShapeMutated = [weakCtx, handle](bool trackOriginal) {
             auto locked = weakCtx.lock();
-            if (!locked || locked->writing || locked->unloading) return;
+            if (!locked || locked->writing || locked->unloading.load(std::memory_order_acquire)) return;
             auto it = locked->entries.find(handle);
             if (it == locked->entries.end()) return;
             if (trackOriginal) {
@@ -1122,12 +1131,12 @@ struct Watcher : implements<Watcher, IVisualTreeServiceCallback2, non_agile> {
                 } else {
                     DWORD_PTR res = 0;
                     if (!SendMessageTimeoutW(ctx->host, UnloadMessage, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1500, &res)) {
-                        ctx->unloading = true;
+                        ctx->unloading.store(true, std::memory_order_release);
                         ctx->StopWatchdog(false);
                     }
                 }
             } else {
-                ctx->unloading = true;
+                ctx->unloading.store(true, std::memory_order_release);
                 ctx->StopWatchdog(false);
             }
         }
@@ -1152,7 +1161,7 @@ struct Watcher : implements<Watcher, IVisualTreeServiceCallback2, non_agile> {
 
         try {
             auto ctx = EnsureContextForCurrentThread();
-            if (ctx->unloading) return S_OK;
+            if (ctx->unloading.load(std::memory_order_acquire)) return S_OK;
 
             if (mutation == Remove) {
                 ctx->pendingShapes.erase(e.Handle);
@@ -1216,6 +1225,7 @@ struct Watcher : implements<Watcher, IVisualTreeServiceCallback2, non_agile> {
     }
 };
 
+static std::atomic<bool> g_processDetaching{false};
 static std::mutex g_activeWatcherMutex;
 static com_ptr<Watcher> g_activeWatcher;
 
@@ -1229,7 +1239,7 @@ struct Site : implements<Site, IObjectWithSite> {
                 com_ptr<Watcher> localWatcher = std::move(watcher);
                 site.copy_from(nullptr);
                 if (localWatcher) {
-                    {
+                    if (!g_processDetaching.load(std::memory_order_acquire)) {
                         std::lock_guard lock(g_activeWatcherMutex);
                         if (g_activeWatcher.get() == localWatcher.get()) {
                             g_activeWatcher = nullptr;
@@ -1238,6 +1248,10 @@ struct Site : implements<Site, IObjectWithSite> {
                     localWatcher->Shutdown();
                 }
                 return S_OK;
+            }
+            if (g_processDetaching.load(std::memory_order_acquire)) {
+                site.copy_from(nullptr);
+                return E_FAIL;
             }
 
             site.copy_from(p);
@@ -1352,17 +1366,13 @@ STDAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void** pp) {
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID lpReserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_module = instance;
-    } else if (reason == DLL_PROCESS_DETACH && !lpReserved) {
-        // Never invoke COM, SendMessageTimeoutW, or blocking UnregisterWaitEx under the OS Loader Lock.
-        com_ptr<Watcher> active;
-        {
-            std::lock_guard lock(g_activeWatcherMutex);
-            active = std::move(g_activeWatcher);
+        g_processDetaching.store(false, std::memory_order_release);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        // Never acquire C++ mutexes, invoke COM, SendMessageTimeoutW, or blocking UnregisterWaitEx under the OS Loader Lock.
+        g_processDetaching.store(true, std::memory_order_release);
+        if (!lpReserved) {
+            UnregisterClassW(HostClass, g_module);
         }
-        if (active && active->shared) {
-            active->shared->shuttingDown.store(true);
-        }
-        UnregisterClassW(HostClass, g_module);
     }
     return TRUE;
 }

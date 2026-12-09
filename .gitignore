@@ -14,7 +14,6 @@ dist-ssr
 
 # Editor directories and files
 .vscode/*
-!.vscode/extensions.json
 .idea
 .DS_Store
 *.suo
@@ -24,6 +23,8 @@ dist-ssr
 *.sw?
 
 # Root runtime dumps & local binaries
+Nimovay*.exe
+Nimovay*.zip
 Island*.exe
 Island*.zip
 settings.txt
@@ -40,14 +41,18 @@ cc_layout.txt
 desktop_widgets.txt
 quick_actions.txt
 google_tasks.txt
-
-# Local workspace governance & agent tracking (kept locally only)
-.agent/
-AGENTS.md
-PROJECT.md
-TASKS.md
-STATUS.md
-HANDOFF.md
+google_calendar.txt
+calendar_state.txt
+google_client_secret.dat
+gtasks_deleted.txt
+calendar_store.json
+calendar_events.txt
+music_account.dat
+music_library.json
+nimovay.portable
+dist-public/
+*.bak
+*.old
 
 # Local environment & OAuth credential files
 .env
@@ -57,9 +62,6 @@ client_secret*.json
 # Generated native taskbar resources
 src-tauri/resources/
 
-# Internal coordination, build notes & python caches
-coordination/
-design-system/
+# Python caches
 __pycache__/
 *.pyc
-MUSIC_INTEGRATION.txt

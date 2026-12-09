@@ -19,7 +19,7 @@ use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterI
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED, STGM_READ,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -287,6 +287,13 @@ enum SampleKind {
 }
 
 unsafe fn sample_kind(fmt: *const WAVEFORMATEX) -> Option<SampleKind> {
+    if fmt.is_null() {
+        return None;
+    }
+    const KSDATAFORMAT_SUBTYPE_PCM: GUID =
+        GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
+        GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
     let f = unsafe { &*fmt };
     let tag = f.wFormatTag;
     let bits = f.wBitsPerSample;
@@ -296,12 +303,15 @@ unsafe fn sample_kind(fmt: *const WAVEFORMATEX) -> Option<SampleKind> {
         (1, 32) => Some(SampleKind::I32),
         (0xFFFE, _) if f.cbSize >= 22 => {
             let ext = unsafe { &*(fmt as *const WAVEFORMATEXTENSIBLE) };
-            let sub = ext.SubFormat.data1;
-            match (sub, bits) {
-                (3, 32) => Some(SampleKind::F32),
-                (1, 16) => Some(SampleKind::I16),
-                (1, 32) => Some(SampleKind::I32),
-                _ => None,
+            let sub = unsafe { std::ptr::addr_of!(ext.SubFormat).read_unaligned() };
+            if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && bits == 32 {
+                Some(SampleKind::F32)
+            } else if sub == KSDATAFORMAT_SUBTYPE_PCM && bits == 16 {
+                Some(SampleKind::I16)
+            } else if sub == KSDATAFORMAT_SUBTYPE_PCM && bits == 32 {
+                Some(SampleKind::I32)
+            } else {
+                None
             }
         }
         _ => None,
@@ -467,11 +477,15 @@ unsafe fn run_loopback_session(analyzer: &mut Analyzer) -> Result<(), &'static s
 
     let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|_| "activate")?;
     let fmt = unsafe { client.GetMixFormat() }.map_err(|_| "mixformat")?;
-    let (channels, kind, bytes_per) = unsafe {
+    if fmt.is_null() {
+        return Err("null mixformat");
+    }
+    let (channels, kind, bytes_per, block_align) = unsafe {
         let ch = (*fmt).nChannels as usize;
         let k = sample_kind(fmt);
         let bp = ((*fmt).wBitsPerSample / 8) as usize;
-        (ch, k, bp)
+        let ba = (*fmt).nBlockAlign as usize;
+        (ch, k, bp, ba)
     };
     let init = unsafe {
         client.Initialize(
@@ -488,7 +502,7 @@ unsafe fn run_loopback_session(analyzer: &mut Analyzer) -> Result<(), &'static s
     let Some(kind) = kind else {
         return Err("unsupported sample format");
     };
-    if channels == 0 || bytes_per == 0 {
+    if channels == 0 || bytes_per == 0 || channels.checked_mul(bytes_per) != Some(block_align) {
         return Err("invalid channels");
     }
     let capture: IAudioCaptureClient = unsafe { client.GetService() }.map_err(|_| "capture service")?;
@@ -778,6 +792,9 @@ pub fn set_default_audio_output(device_id_str: &str) -> Result<(), String> {
     if device_id_str.trim().is_empty() {
         return Err("Mã thiết bị âm thanh không hợp lệ".into());
     }
+    if !list_audio_outputs().iter().any(|d| d.id == device_id_str) {
+        return Err("Không tìm thấy thiết bị âm thanh đầu ra hợp lệ".into());
+    }
     const CLSID_POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
     const IID_IPOLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
 
@@ -788,7 +805,7 @@ pub fn set_default_audio_output(device_id_str: &str) -> Result<(), String> {
     let res = unsafe {
         let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let created: windows::core::Result<IUnknown> =
-            CoCreateInstance(&CLSID_POLICY_CONFIG, None, CLSCTX_ALL);
+            CoCreateInstance(&CLSID_POLICY_CONFIG, None, CLSCTX_INPROC_SERVER);
         let outcome = match created {
             Ok(unk) => {
                 let mut raw_ptr: *mut c_void = std::ptr::null_mut();
@@ -796,18 +813,22 @@ pub fn set_default_audio_output(device_id_str: &str) -> Result<(), String> {
                     let cfg = IUnknown::from_raw(raw_ptr);
                     // IUnknown (3 slots) + IPolicyConfig slots 3..12 -> SetDefaultEndpoint is slot 13
                     let vt = *(cfg.as_raw() as *const *const *const c_void);
-                    let set_fn: unsafe extern "system" fn(*mut c_void, PCWSTR, i32) -> HRESULT =
-                        std::mem::transmute_copy(&*vt.add(13));
-                    let mut any_ok = false;
-                    for role in [eConsole.0, eMultimedia.0, eCommunications.0] {
-                        if set_fn(cfg.as_raw(), PCWSTR(wide.as_ptr()), role).is_ok() {
-                            any_ok = true;
-                        }
-                    }
-                    if any_ok {
-                        Ok(())
+                    if vt.is_null() || (*vt.add(13)).is_null() {
+                        Err("Vtable IPolicyConfig không hợp lệ".to_string())
                     } else {
-                        Err("Không thể đặt thiết bị mặc định".to_string())
+                        let set_fn: unsafe extern "system" fn(*mut c_void, PCWSTR, i32) -> HRESULT =
+                            std::mem::transmute_copy(&*vt.add(13));
+                        let mut any_ok = false;
+                        for role in [eConsole.0, eMultimedia.0, eCommunications.0] {
+                            if set_fn(cfg.as_raw(), PCWSTR(wide.as_ptr()), role).is_ok() {
+                                any_ok = true;
+                            }
+                        }
+                        if any_ok {
+                            Ok(())
+                        } else {
+                            Err("Không thể đặt thiết bị mặc định".to_string())
+                        }
                     }
                 } else {
                     Err("IPolicyConfig QueryInterface thất bại".to_string())

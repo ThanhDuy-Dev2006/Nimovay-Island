@@ -44,10 +44,17 @@ fn load_local_env_creds() {
         "ISLAND_AI_API_KEY",
         "NIMOVAY_AI_ENDPOINT",
         "ISLAND_AI_ENDPOINT",
+        "NIMOVAY_UPDATE_PUBLIC_KEY",
+        "NIMOVAY_ALLOW_LOCAL_ENV",
+        "NIMOVAY_BUILD_CHANNEL",
         "NIMOVAY_SKIP_LOCAL_ENV",
         "ISLAND_SKIP_LOCAL_ENV",
     ] {
         println!("cargo:rerun-if-env-changed={}", key);
+    }
+
+    if let Some(upd_pub) = env_var_trimmed("NIMOVAY_UPDATE_PUBLIC_KEY") {
+        println!("cargo:rustc-env=NIMOVAY_UPDATE_PUBLIC_KEY={}", upd_pub);
     }
 
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
@@ -70,12 +77,16 @@ fn load_local_env_creds() {
         .unwrap_or_default();
 
     let skip_local_env = std::env::var("ISLAND_SKIP_LOCAL_ENV").as_deref() == Ok("1")
-        || std::env::var("NIMOVAY_SKIP_LOCAL_ENV").as_deref() == Ok("1");
+        || std::env::var("NIMOVAY_SKIP_LOCAL_ENV").as_deref() == Ok("1")
+        || std::env::var("NIMOVAY_BUILD_CHANNEL").as_deref() == Ok("public");
+    // Fail-closed: never embed .env / .env.local secrets unless explicitly opted in.
+    let allow_local_env =
+        !skip_local_env && std::env::var("NIMOVAY_ALLOW_LOCAL_ENV").as_deref() == Ok("1");
 
     for name in [".env.local", ".env"] {
         let p = root.join(name);
         println!("cargo:rerun-if-changed={}", p.display());
-        if skip_local_env {
+        if !allow_local_env {
             continue;
         }
         if let Ok(raw) = std::fs::read_to_string(&p) {

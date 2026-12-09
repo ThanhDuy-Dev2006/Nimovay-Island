@@ -37,6 +37,15 @@ function sanitizeImageDataUrl(val, maxLen = 2 * 1024 * 1024) {
   return /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(s) ? s : "";
 }
 
+function safeAssign(target, src) {
+  if (!target || typeof target !== "object" || !src || typeof src !== "object") return target;
+  for (const k of Object.keys(src)) {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    target[k] = src[k];
+  }
+  return target;
+}
+
 let dockSettings = {
   colorMode: "dark",
   accentColor: "auto",
@@ -910,7 +919,7 @@ listen("island-hw", (e) => {
 
 function syncDockSettings(s) {
   if (!s || typeof s !== "object") return;
-  Object.assign(dockSettings, s);
+  safeAssign(dockSettings, s);
   applyThemeAndSizing();
   renderDock(true);
 }
@@ -944,7 +953,7 @@ window.addEventListener("resize", () => {
 (async () => {
   try {
     const raw = await invoke("load_data_file", { filename: "settings.txt" });
-    if (raw) Object.assign(dockSettings, JSON.parse(raw));
+    if (raw) safeAssign(dockSettings, JSON.parse(raw));
   } catch (_) {}
   applyThemeAndSizing();
   updateDockClock();

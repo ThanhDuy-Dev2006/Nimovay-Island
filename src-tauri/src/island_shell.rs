@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
-use windows::core::{w, s, BOOL, GUID, HSTRING, PCWSTR};
+use windows::core::{w, s, BOOL, GUID, HSTRING};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, PROPERTYKEY, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmIsCompositionEnabled,
@@ -145,11 +145,32 @@ fn aumid_of_hwnd(hwnd: HWND) -> Option<String> {
     }
 }
 
+fn read_unaligned_u16_vec(ptr: *const c_void, buf: &[u8], units: usize) -> Option<Vec<u16>> {
+    if ptr.is_null() || units == 0 {
+        return None;
+    }
+    let byte_len = units.checked_mul(2)?;
+    let start_addr = buf.as_ptr() as usize;
+    let end_addr = start_addr.checked_add(buf.len())?;
+    let ptr_addr = ptr as usize;
+    let ptr_end = ptr_addr.checked_add(byte_len)?;
+    if ptr_addr < start_addr || ptr_end > end_addr {
+        return None;
+    }
+    let mut out = Vec::with_capacity(units);
+    for idx in 0..units {
+        // SAFETY: verified ptr..ptr+units*2 lies inside buf.
+        let val = unsafe { std::ptr::read_unaligned((ptr as *const u16).add(idx)) };
+        out.push(val);
+    }
+    Some(out)
+}
+
 fn read_exe_file_description(path: &str) -> String {
     unsafe {
         let wide = HSTRING::from(path);
         let size = GetFileVersionInfoSizeW(&wide, None);
-        if size == 0 {
+        if size == 0 || size > 4 * 1024 * 1024 {
             return String::new();
         }
         let mut buf = vec![0u8; size as usize];
@@ -167,15 +188,22 @@ fn read_exe_file_description(path: &str) -> String {
         .as_bool()
             && len >= 4
         {
-            let t = std::slice::from_raw_parts(ptr as *const u16, 2);
-            format!("{:04x}{:04x}", t[0], t[1])
+            if let Some(t) = read_unaligned_u16_vec(ptr, &buf, 2) {
+                format!("{:04x}{:04x}", t[0], t[1])
+            } else {
+                "040904b0".to_string()
+            }
         } else {
             "040904b0".to_string()
         };
         let key = HSTRING::from(format!("\\StringFileInfo\\{lang}\\FileDescription"));
+        ptr = std::ptr::null_mut();
+        len = 0;
         if VerQueryValueW(buf.as_ptr() as *const _, &key, &mut ptr, &mut len).as_bool() && len > 1 {
-            let s = std::slice::from_raw_parts(ptr as *const u16, len as usize);
-            return PCWSTR(s.as_ptr()).to_string().unwrap_or_default().trim().to_string();
+            if let Some(units) = read_unaligned_u16_vec(ptr, &buf, len as usize) {
+                let nul_pos = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+                return String::from_utf16_lossy(&units[..nul_pos]).trim().to_string();
+            }
         }
         String::new()
     }
@@ -341,12 +369,19 @@ pub fn capture_window_thumb_b64(hwnd_val: isize, max_w: u32) -> Option<String> {
         }
         let mut wr = RECT::default();
         GetWindowRect(h, &mut wr).ok()?;
-        let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
-        if ww < 60 || wh < 60 || ww > 7000 || wh > 7000 {
+        let (ww, wh) = (wr.right.saturating_sub(wr.left), wr.bottom.saturating_sub(wr.top));
+        if ww < 60 || wh < 60 || ww > 3840 || wh > 2160 {
             return None;
         }
         let screen = GetDC(None);
+        if screen.is_invalid() {
+            return None;
+        }
         let dc = CreateCompatibleDC(Some(screen));
+        if dc.is_invalid() {
+            ReleaseDC(None, screen);
+            return None;
+        }
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -443,15 +478,50 @@ pub fn activate_window(hwnd_val: isize, toggle_minimize: bool) -> bool {
     }
 }
 
+fn is_blocked_shell_class(cls: &str) -> bool {
+    matches!(
+        cls,
+        "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW"
+    )
+}
+
+pub(crate) fn is_valid_non_broadcast_hwnd(hwnd_val: isize) -> bool {
+    hwnd_val > 0 && hwnd_val != 0xFFFF
+}
+
+fn validate_external_window_target(hwnd_val: isize) -> Option<HWND> {
+    if !is_valid_non_broadcast_hwnd(hwnd_val) {
+        return None;
+    }
+    let hwnd = HWND(hwnd_val as *mut _);
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    let cls = class_of(hwnd);
+    if is_blocked_shell_class(&cls) {
+        return None;
+    }
+    Some(hwnd)
+}
+
 pub fn close_window(hwnd_val: isize) {
-    unsafe {
-        let _ = PostMessageW(Some(HWND(hwnd_val as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+    if let Some(hwnd) = validate_external_window_target(hwnd_val) {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
     }
 }
 
 pub fn minimize_window(hwnd_val: isize) {
-    unsafe {
-        let _ = ShowWindow(HWND(hwnd_val as *mut _), SW_MINIMIZE);
+    if let Some(hwnd) = validate_external_window_target(hwnd_val) {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        }
     }
 }
 
@@ -844,7 +914,43 @@ pub fn get_foreground_app_menu(own_pid: u32) -> ForegroundAppMenu {
     }
 }
 
+pub(crate) fn is_allowed_menu_chord_for_path(path: &str, vks: &[u16]) -> bool {
+    if vks.is_empty() || vks.len() > 4 {
+        return false;
+    }
+    let check_groups = |groups: &[AppMenuGroup]| -> bool {
+        groups
+            .iter()
+            .flat_map(|g| g.items.iter())
+            .any(|item| !item.sep && item.vks == vks)
+    };
+    if check_groups(&app_menu_profile_for_path(path)) {
+        return true;
+    }
+    !path.is_empty() && check_groups(&app_menu_profile_for_path(""))
+}
+
+pub(crate) fn validate_app_menu_shortcut_request(target_hwnd: isize, vks: &[u16]) -> bool {
+    if vks.is_empty() || vks.len() > 4 {
+        return false;
+    }
+    let path = if target_hwnd != 0 {
+        let Some(hwnd) = validate_external_window_target(target_hwnd) else {
+            return false;
+        };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        exe_path_of_pid(pid).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    is_allowed_menu_chord_for_path(&path, vks)
+}
+
 pub fn exec_app_menu_shortcut(target_hwnd: isize, vks: Vec<u16>) {
+    if !validate_app_menu_shortcut_request(target_hwnd, &vks) {
+        return;
+    }
     if target_hwnd != 0 && unsafe { IsWindow(Some(HWND(target_hwnd as *mut _))) }.as_bool() {
         let _ = activate_window(target_hwnd, false);
         std::thread::sleep(Duration::from_millis(60));
@@ -2382,10 +2488,28 @@ unsafe fn pidl_display_name(
     }
 }
 
+fn is_valid_pidl(buf: &[u8]) -> bool {
+    let mut off = 0usize;
+    while off + 2 <= buf.len() {
+        let cb = u16::from_le_bytes([buf[off], buf[off + 1]]) as usize;
+        if cb == 0 {
+            return true;
+        }
+        if cb < 2 || off.checked_add(cb).is_none_or(|end| end > buf.len()) {
+            return false;
+        }
+        off += cb;
+    }
+    false
+}
+
 fn pin_from_taskband_chunk(chunk: &[u8], taskbar_lnks: &[(String, PathBuf)]) -> Option<TaskbarPin> {
     if chunk.len() >= 2 {
         let mut pidl_buf = chunk.to_vec();
         pidl_buf.extend_from_slice(&[0u8, 0u8]);
+        if !is_valid_pidl(&pidl_buf) {
+            return None;
+        }
         let pidl_ptr = pidl_buf.as_ptr() as *const ITEMIDLIST;
         let parse_opt = unsafe {
             pidl_display_name(pidl_ptr, SIGDN_DESKTOPABSOLUTEPARSING)
@@ -3312,6 +3436,33 @@ mod tests {
         ctrl.restore(&ops);
         assert_eq!(ops.inner.lock().unwrap().ab_state, ABS_ALWAYSONTOP_FLAG);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pidl_validator_rejects_malformed_or_oob_shitemid_lengths() {
+        assert!(!is_valid_pidl(&[]));
+        assert!(is_valid_pidl(&[0x00, 0x00]));
+        assert!(is_valid_pidl(&[0x04, 0x00, 0xAA, 0xBB, 0x00, 0x00]));
+        // cb == 1 (< 2) invalid
+        assert!(!is_valid_pidl(&[0x01, 0x00, 0x00, 0x00]));
+        // cb == 10 exceeds buffer len 6
+        assert!(!is_valid_pidl(&[0x0A, 0x00, 0x11, 0x22, 0x00, 0x00]));
+    }
+
+    #[test]
+    fn app_menu_chord_and_hwnd_validation_block_win_r_and_broadcast() {
+        // Reject Win+R (0x5B, 0x52) and oversized chords
+        assert!(!is_allowed_menu_chord_for_path("", &[0x5B, 0x52]));
+        assert!(!is_allowed_menu_chord_for_path(r"C:\Windows\explorer.exe", &[0x5B, 0x52]));
+        assert!(!is_allowed_menu_chord_for_path("", &[]));
+        assert!(!is_allowed_menu_chord_for_path("", &[0x11, 0x43, 0x44, 0x45, 0x46]));
+        // Allow genuine menu chord Ctrl+C (0x11, 0x43)
+        assert!(is_allowed_menu_chord_for_path("", &[0x11, 0x43]));
+        // Reject HWND_BROADCAST (0xFFFF) and 0
+        assert!(!is_valid_non_broadcast_hwnd(0xFFFF));
+        assert!(!is_valid_non_broadcast_hwnd(0));
+        assert!(!is_valid_non_broadcast_hwnd(-1));
+        assert!(is_valid_non_broadcast_hwnd(0x1234));
     }
 }
 

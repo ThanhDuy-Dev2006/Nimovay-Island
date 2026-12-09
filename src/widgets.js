@@ -431,7 +431,8 @@ function escapeHtml(s) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function isReducedMotionPreferred() {
@@ -554,6 +555,25 @@ function sanitizeImageDataUrl(val, maxLen = 2 * 1024 * 1024) {
   return /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(s) ? s : "";
 }
 
+function safeAssign(target, src) {
+  if (!target || typeof target !== "object" || !src || typeof src !== "object") return target;
+  for (const k of Object.keys(src)) {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    target[k] = src[k];
+  }
+  return target;
+}
+
+function sanitizeCssColor(val) {
+  if (typeof val !== "string") return "";
+  const s = val.trim();
+  if (!s || s.length > 64) return "";
+  if (s === "transparent") return s;
+  if (/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(s)) return s;
+  if (/^(?:rgb|rgba|hsl|hsla)\(\s*[0-9.%\s,/+-]{3,48}\)$/i.test(s)) return s;
+  return "";
+}
+
 const DEFAULT_MIST_RAIL_BUTTONS = [
   { id: "downloads", label: "Tải xuống (Downloads)", icon: "rail_dl", kind: "folder", target: "shell:Downloads", browser: "" },
   { id: "gallery", label: "Thư viện Widgets", icon: "rail_send", kind: "builtin", target: "gallery", browser: "" },
@@ -629,16 +649,23 @@ function normalizeWidget(raw, fallbackIdx = 0) {
   const validStyle = validStyles.includes(raw?.style) ? raw.style : (isFramelessDefault ? "frameless" : (isLiquidDefault ? "liquid_glass" : "inherit"));
   const hasOp = raw?.opacity !== undefined && raw?.opacity !== null && raw?.opacity !== "";
   const op = hasOp ? Number(raw.opacity) : NaN;
-  const rawOpts = (raw?.opts && typeof raw.opts === "object") ? { ...raw.opts } : {};
+  const rawOpts = safeAssign({}, (raw?.opts && typeof raw.opts === "object") ? raw.opts : {});
   let opts = rawOpts;
   // Only migrate untouched collection branding; preserve user-authored notes and titles.
   if (opts.collectionId && opts.author === "Island" && opts.quote === "Giữ một khoảng bình yên cho chính mình.") opts.author = "Nimovay";
   if (isMist) {
-    opts = { color1: "#ffffff", color2: "#a5f3fc", lang: "en", ...rawOpts };
+    opts = safeAssign({ color1: "#ffffff", color2: "#a5f3fc", lang: "en" }, rawOpts);
   } else if (isRobot) {
-    opts = { color1: "#ffffff", color2: "#38bdf8", lang: "en", hour12: false, ...rawOpts };
+    opts = safeAssign({ color1: "#ffffff", color2: "#38bdf8", lang: "en", hour12: false }, rawOpts);
   } else if (isMond) {
-    opts = { color1: "#ffffff", color2: "#fa7e00", ...rawOpts };
+    opts = safeAssign({ color1: "#ffffff", color2: "#fa7e00" }, rawOpts);
+  }
+  for (const ck of ["color1", "color2", "colorBg", "colorMuted"]) {
+    if (opts[ck] !== undefined) {
+      const safeC = sanitizeCssColor(opts[ck]);
+      if (safeC) opts[ck] = safeC;
+      else delete opts[ck];
+    }
   }
   if (typeof opts.photoDataUrl !== "undefined") {
     const safePhoto = sanitizePhotoDataUrl(opts.photoDataUrl);
@@ -657,6 +684,7 @@ function normalizeWidget(raw, fallbackIdx = 0) {
   const rawLayouts = (raw?.monitorLayouts && typeof raw.monitorLayouts === "object") ? raw.monitorLayouts : {};
   const monitorLayouts = {};
   Object.keys(rawLayouts).forEach((k) => {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") return;
     const lv = rawLayouts[k];
     if (lv && typeof lv === "object") {
       monitorLayouts[k] = {
@@ -907,6 +935,16 @@ function stageWidgetSnapshot(raw, revision) {
 }
 
 function acceptWidgetSnapshot(raw) {
+  const _assign = typeof safeAssign === "function"
+    ? safeAssign
+    : (t, s) => {
+      if (!t || typeof t !== "object" || !s || typeof s !== "object") return t;
+      for (const k of Object.keys(s)) {
+        if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+        t[k] = s[k];
+      }
+      return t;
+    };
   const arr = JSON.parse(raw);
   if (!Array.isArray(arr)) throw new Error("Invalid widget list");
   // Keep references held by the open editor and its event handlers alive.
@@ -915,7 +953,7 @@ function acceptWidgetSnapshot(raw) {
   const linked = typeof linkReferenceWidgetInstances === "function" ? linkReferenceWidgetInstances(normalizedRows) : {widgets:normalizedRows,changed:false};
   placedWidgets = linked.widgets.map((normalized) => {
     const old = existing.get(normalized.id);
-    return old ? Object.assign(old, normalized) : normalized;
+    return old ? _assign(old, normalized) : normalized;
   });
   if (typeof editingWidgetId !== "undefined" && editingWidgetId && !placedWidgets.some(w => w.id === editingWidgetId)) closeWidgetEditor();
   // Migration must be diffed against the original disk snapshot, so obsolete copies are deleted.
@@ -3478,14 +3516,21 @@ function renderWidgets() {
     const alpha = (clampedOp / 100).toFixed(2);
     card.style.setProperty("--wc-alpha", alpha);
     card.classList.toggle("is-bg-transparent", clampedOp === 0);
-    const hasCustomColors = Boolean(w.opts?.color1 || w.opts?.color2 || w.opts?.colorMuted);
-    const hasCustomBg = Boolean(w.opts?.colorBg);
+    const _safeColor = typeof sanitizeCssColor === "function"
+      ? sanitizeCssColor
+      : (v) => (typeof v === "string" && /^#[0-9a-fA-F]{3,8}$/.test(v.trim()) ? v.trim() : "");
+    const c1 = _safeColor(w.opts?.color1);
+    const c2 = _safeColor(w.opts?.color2);
+    const cBg = _safeColor(w.opts?.colorBg);
+    const cMut = _safeColor(w.opts?.colorMuted);
+    const hasCustomColors = Boolean(c1 || c2 || cMut);
+    const hasCustomBg = Boolean(cBg);
     card.classList.toggle("has-custom-colors", hasCustomColors);
     card.classList.toggle("has-custom-bg", hasCustomBg);
-    if (w.opts?.color1) card.style.setProperty("--w-c1", w.opts.color1);
-    if (w.opts?.color2) card.style.setProperty("--w-c2", w.opts.color2);
-    if (w.opts?.colorBg) card.style.setProperty("--w-bg", w.opts.colorBg);
-    if (w.opts?.colorMuted) card.style.setProperty("--w-muted", w.opts.colorMuted);
+    if (c1) card.style.setProperty("--w-c1", c1);
+    if (c2) card.style.setProperty("--w-c2", c2);
+    if (cBg) card.style.setProperty("--w-bg", cBg);
+    if (cMut) card.style.setProperty("--w-muted", cMut);
 
     const { cardW, minLeft } = getCardLayoutBounds(cardWView, styleCls);
     const initMinLeft = w.type === "mist_rail" ? 8 : 8;
@@ -5996,7 +6041,8 @@ function renderThemePacksList(presetList) {
     themePacks.forEach((pack) => {
       const title = pack.title || pack.id;
       const desc = pack.subtitle || "";
-      const previewRel = pack.preview_data_url || `themes/${pack.id}/preview.jpg`;
+      const safePackId = /^[a-zA-Z0-9_-]+$/.test(String(pack.id || "")) ? pack.id : "default";
+      const previewRel = sanitizeImageDataUrl(pack.preview_data_url) || `themes/${safePackId}/preview.jpg`;
       const isActive = activeId === pack.id;
       const isVidMode = selectedBgMode === "video";
 
@@ -6718,7 +6764,7 @@ listen("island-media-updated", (e) => {
 
 listen("island-settings", (e) => {
   if (e?.payload?.settings) {
-    Object.assign(widSettings, e.payload.settings);
+    safeAssign(widSettings, e.payload.settings);
     applyThemeTokens();
     if (viewMode === "widgets") renderWidgets();
   }
@@ -6737,15 +6783,22 @@ listen("island-brightness", (e) => {
 
 listen("island-file-changed", async (e) => {
   if (viewMode !== "widgets") return;
+  const _assign = typeof safeAssign === "function"
+    ? safeAssign
+    : (t, s) => {
+      if (!t || typeof t !== "object" || !s || typeof s !== "object") return t;
+      for (const k of Object.keys(s)) {
+        if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+        t[k] = s[k];
+      }
+      return t;
+    };
   const fn = e?.payload?.filename;
-  const content = e?.payload?.content;
   if (fn === "settings.txt") {
     try {
-      const raw = (typeof content === "string" && content.trim() !== "")
-        ? content
-        : await invoke("load_data_file", { filename: "settings.txt" }).catch(() => "");
+      const raw = await invoke("load_data_file", { filename: "settings.txt" }).catch(() => "");
       if (raw) {
-        Object.assign(widSettings, JSON.parse(raw));
+        _assign(widSettings, JSON.parse(raw));
         applyThemeTokens();
         renderWidgets();
       }
@@ -6755,22 +6808,6 @@ listen("island-file-changed", async (e) => {
   if (fn === "desktop_widgets.txt") {
     const rev = Number(e?.payload?.widget_revision);
     if (Number.isSafeInteger(rev) && rev > 0 && rev <= widgetSnapshotRevision) return;
-    if (typeof content === "string" && content.trim() !== "") {
-      try {
-        const arr = JSON.parse(content);
-        if (Array.isArray(arr)) {
-          if (!stageWidgetSnapshot(content, rev)) return;
-          if (widgetSavePending) return;
-          const linked = acceptWidgetSnapshot(content);
-          deferredWidgetSnapshot = null;
-          const migrated = migrateLegacyWidgets(placedWidgets, themeMonitors, getPrimaryMonitorId());
-          if (migrated || linked) await saveWidgetsData();
-          renderWidgets();
-          if (widgetGallery && !widgetGallery.hidden) renderGallery();
-          return;
-        }
-      } catch (_) {}
-    }
     if (Number.isSafeInteger(rev) && rev > widgetSnapshotRevision) {
       widgetSnapshotRevision = rev;
     }
@@ -6788,76 +6825,22 @@ listen("island-file-changed", async (e) => {
   const needs = getWidgetDataNeeds();
   if (fn === "water.txt") {
     if (!needs.water || isSavingWaterFromWidget) return;
-    if (content) {
-      try {
-        widgetWater = normalizeWidgetWater(JSON.parse(content));
-        loadedWidgetSources.water = true;
-        updateWidgetsTick("water");
-        return;
-      } catch (_) {}
-    }
     fetchWidgetWater();
     return;
   }
   if (fn === "notes.txt") {
     if (!needs.notes || isSavingNotesFromWidget) return;
-    if (content) {
-      try {
-        const parsed = JSON.parse(content);
-        if (parsed && typeof parsed === "object") {
-          widgetNotes.notes = (parsed.notes && typeof parsed.notes === "object") ? { ...parsed.notes } : {};
-          widgetNotes.checklists = (parsed.checklists && typeof parsed.checklists === "object") ? { ...parsed.checklists } : {};
-          widgetNotes.updatedAt = Number(parsed.updatedAt) || 0;
-          loadedWidgetSources.notes = true;
-          updateWidgetsTick("notes");
-          return;
-        }
-      } catch (_) {}
-    }
     fetchWidgetNotes();
     return;
   }
   if (fn === "todo.txt") {
     if (!needs.todos) return;
-    if (content) {
-      try {
-        const arr = JSON.parse(content);
-        if (Array.isArray(arr)) {
-          widgetTodos = arr;
-          loadedWidgetSources.todos = true;
-          updateWidgetsTick("tasks");
-          return;
-        }
-      } catch (_) {}
-    }
     fetchWidgetTodos();
   } else if (fn === "clipboard.txt") {
     if (!needs.clipboard) return;
-    if (content) {
-      try {
-        const arr = JSON.parse(content);
-        if (Array.isArray(arr)) {
-          widgetClipboard = arr;
-          loadedWidgetSources.clipboard = true;
-          updateWidgetsTick("clipboard");
-          return;
-        }
-      } catch (_) {}
-    }
     fetchWidgetClipboard();
   } else if (fn === "weather.txt") {
     if (!needs.weather) return;
-    if (content) {
-      try {
-        const parsed = JSON.parse(content);
-        if (parsed && typeof parsed === "object") {
-          widgetWeather = parsed;
-          loadedWidgetSources.weather = true;
-          updateWidgetsTick("weather");
-          return;
-        }
-      } catch (_) {}
-    }
     fetchWidgetWeather();
   }
 }).catch(() => {});
@@ -6892,7 +6875,7 @@ window.addEventListener("beforeunload", () => {
 (async () => {
   try {
     const raw = await invoke("load_data_file", { filename: "settings.txt" });
-    if (raw) Object.assign(widSettings, JSON.parse(raw));
+    if (raw) safeAssign(widSettings, JSON.parse(raw));
   } catch (_) {}
   applyThemeTokens();
 

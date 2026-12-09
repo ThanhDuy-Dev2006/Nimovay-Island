@@ -32,7 +32,17 @@ function escapeHtml(s) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function safeAssign(target, src) {
+  if (!target || typeof target !== "object" || !src || typeof src !== "object") return target;
+  for (const k of Object.keys(src)) {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    target[k] = src[k];
+  }
+  return target;
 }
 
 function sanitizeImageDataUrl(val, maxLen = 2 * 1024 * 1024) {
@@ -2187,7 +2197,7 @@ listen("island-overlay-open", (e) => {
 
 function syncOverlaySettings(s) {
   if (!s || typeof s !== "object") return;
-  Object.assign(cachedSettings, s);
+  safeAssign(cachedSettings, s);
   applyThemeTokens(cachedSettings);
   applyQpAcrylicClass();
   if (currentView === "quick_panel") renderQpHeroes();
@@ -2275,16 +2285,6 @@ listen("island-file-changed", async (e) => {
     return;
   }
   if (fn !== "todo.txt") return;
-  if (typeof e.payload.content === "string" && e.payload.content !== "") {
-    try {
-      const parsed = JSON.parse(e.payload.content);
-      if (Array.isArray(parsed)) {
-        qsTodos = parsed;
-        if (currentView === "quick_search" && qsTab === "todos") renderQuickSearch();
-        return;
-      }
-    } catch (_) {}
-  }
   if (currentView === "quick_search") refreshQsTodos();
 }).catch(() => {});
 
@@ -2295,7 +2295,7 @@ listen("island-file-changed", async (e) => {
   try {
     const raw = await invoke("load_data_file", { filename: "settings.txt" });
     if (raw) {
-      Object.assign(cachedSettings, JSON.parse(raw));
+      safeAssign(cachedSettings, JSON.parse(raw));
     }
   } catch (_) {}
   applyThemeTokens(cachedSettings);

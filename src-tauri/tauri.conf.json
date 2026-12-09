@@ -32,7 +32,11 @@
       "nsis"
     ],
     "resources": {
-      "resources/island-taskbar-tap.dll": "island-taskbar-tap.dll"
+      "resources/island-taskbar-tap.dll": "island-taskbar-tap.dll",
+      "../LICENSE": "LICENSE",
+      "../THIRD_PARTY_NOTICES_MOTLY.md": "THIRD_PARTY_NOTICES_MOTLY.md",
+      "../THIRD_PARTY_NOTICES_TASKBAR.md": "THIRD_PARTY_NOTICES_TASKBAR.md",
+      "../src/fonts/OFL.txt": "OFL.txt"
     },
     "icon": [
       "icons/32x32.png",

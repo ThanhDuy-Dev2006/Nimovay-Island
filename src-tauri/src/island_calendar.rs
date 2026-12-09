@@ -387,6 +387,8 @@ pub struct GoogleCalendarStatus {
     pub writable_calendar_id: String,
     pub conflicts: usize,
     pub has_default_creds: bool,
+    #[serde(default)]
+    pub has_custom_secret: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -765,6 +767,8 @@ fn build_gcal_status(cfg: &GoogleCalendarConfig, store: &CalendarStore) -> Googl
         writable_calendar_id: store.writable_calendar_id.clone(),
         conflicts: store.conflicts.len(),
         has_default_creds: !def_id.is_empty() && !def_sec.is_empty(),
+        has_custom_secret: !crate::load_google_client_secret_dpapi().trim().is_empty()
+            || !cfg.client_secret.trim().is_empty(),
     }
 }
 
@@ -1986,12 +1990,21 @@ pub(crate) async fn google_calendar_disconnect(
     let store = {
         let _guard = lock_calendar_store();
         let mut cfg = load_google_calendar_config();
+        let tok_to_revoke = if !cfg.refresh_token.trim().is_empty() {
+            cfg.refresh_token.clone()
+        } else {
+            cfg.access_token.clone()
+        };
         cfg.access_token.clear();
         cfg.refresh_token.clear();
         cfg.expires_at = 0;
         cfg.email.clear();
         cfg.last_sync.clear();
         save_google_calendar_config(&cfg)?;
+        crate::cleanup_token_backups_for_file("google_calendar.txt");
+        if !tok_to_revoke.trim().is_empty() {
+            crate::revoke_google_oauth_token_best_effort(&tok_to_revoke);
+        }
 
         let mut store = load_calendar_store(false);
         store.google_connected = false;
@@ -2189,7 +2202,10 @@ pub(crate) async fn google_calendar_start_auth(
                             }
                         }
                     }
-                    if ret_state.as_deref() != Some(state_token.as_str()) {
+                    if !ret_state
+                        .as_deref()
+                        .is_some_and(|s| crate::constant_time_str_eq(s, &state_token))
+                    {
                         let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         continue;
                     }

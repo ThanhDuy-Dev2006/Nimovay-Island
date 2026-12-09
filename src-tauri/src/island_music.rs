@@ -350,7 +350,7 @@ impl Music {
             .name("island-music-events".into())
             .spawn(move || {
                 let (session, host, user) = {
-                    let d = worker.data.lock().unwrap();
+                    let d = worker.data.lock().unwrap_or_else(|e| e.into_inner());
                     (
                         d.account.session.clone(),
                         d.account.host.clone(),
@@ -370,7 +370,7 @@ impl Music {
         Ok(m)
     }
     fn engine(&self) -> Arc<AudioEngine> {
-        let mut slot = self.engine.lock().unwrap();
+        let mut slot = self.engine.lock().unwrap_or_else(|e| e.into_inner());
         slot.get_or_insert_with(|| {
             let app_for_repaint = self.app.clone();
             Arc::new(AudioEngine::new(
@@ -417,7 +417,7 @@ impl Music {
         crate::atomic_write_file(&self.dir.join("music_account.dat"), encrypted.as_bytes())
     }
     fn remember(&self, tracks: &[Track]) {
-        let mut d = self.data.lock().unwrap();
+        let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
         if d.catalog.len() + tracks.len() > 1000 {
             d.catalog.clear();
         }
@@ -439,7 +439,7 @@ impl Music {
             .as_ref()
             .map(|e| e.snapshot())
             .unwrap_or_default();
-        let d = self.data.lock().unwrap();
+        let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
         let current = d.index.and_then(|i| d.queue.get(i));
         let mut state = json!({"current":current.map(public_track),"index":d.index,
             "playing":playback.is_playing,"position":playback.position_secs,"duration":playback.duration_secs,
@@ -514,7 +514,7 @@ impl Music {
         self.persist_current_position();
         let engine = self.engine();
         {
-            let mut d = self.data.lock().unwrap();
+            let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
             let track = d.queue.get(index).cloned().ok_or("Hàng đợi đã thay đổi")?;
             let resume_pos = if resume {
                 d.library
@@ -569,10 +569,10 @@ impl Music {
         Ok(())
     }
     fn toggle(&self) -> Result<(), String> {
-        let engine = self.engine.lock().unwrap().clone();
+        let engine = self.engine.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let snapshot = engine.as_ref().map(|e| e.snapshot()).unwrap_or_default();
         let restart = {
-            let d = self.data.lock().unwrap();
+            let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
             if should_restart_on_toggle(d.ended, &snapshot) {
                 d.index
             } else {
@@ -612,7 +612,7 @@ impl Music {
     }
     fn step(&self, delta: isize) -> Result<(), String> {
         let target = {
-            let mut d = self.data.lock().unwrap();
+            let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
             let i = d.index.ok_or("Chưa có bài đang phát")?;
             if delta < 0 {
                 i.saturating_sub(1)
@@ -623,7 +623,7 @@ impl Music {
             } else {
                 d.ended = true;
                 drop(d);
-                let eng = self.engine.lock().unwrap().clone();
+                let eng = self.engine.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if let Some(e) = eng {
                     e.pause();
                 }
@@ -641,9 +641,9 @@ impl Music {
             _ => None,
         };
         if let Some(generation) = generation {
-            let current = self.engine.lock().unwrap().as_ref()
+            let current = self.engine.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                 .map(|e| e.playback_generation()).unwrap_or(0);
-            let mut d = self.data.lock().unwrap();
+            let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
             if !current_playback_event(generation, d.generation, current) {
                 return;
             }
@@ -668,7 +668,7 @@ impl Music {
                 generation,
                 buffering,
             } => {
-                let mut d = self.data.lock().unwrap();
+                let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
                 if generation != d.generation {
                     return;
                 }
@@ -679,7 +679,7 @@ impl Music {
                 quality,
             } => {
                 let pending_seek = {
-                    let mut d = self.data.lock().unwrap();
+                    let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
                     if generation != d.generation {
                         return;
                     }
@@ -692,14 +692,14 @@ impl Music {
                     }
                 };
                 if let Some(pos) = pending_seek {
-                    let eng = self.engine.lock().unwrap().clone();
+                    let eng = self.engine.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     if let Some(e) = eng {
                         e.seek_async(self.client.clone(), pos);
                     }
                 }
             }
             AppEvent::TrackLoadFailed { generation, error } => {
-                let mut d = self.data.lock().unwrap();
+                let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
                 if generation != d.generation {
                     return;
                 }
@@ -707,7 +707,7 @@ impl Music {
                 d.error = error;
             }
             AppEvent::OAuthLoginUrlReady { flow_gen, .. } => {
-                if self.data.lock().unwrap().auth_generation != flow_gen {
+                if self.data.lock().unwrap_or_else(|e| e.into_inner()).auth_generation != flow_gen {
                     return;
                 }
             }
@@ -717,7 +717,7 @@ impl Music {
                 user,
                 flow_gen,
             } => {
-                let mut d = self.data.lock().unwrap();
+                let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
                 if d.auth_generation != flow_gen || !d.auth_busy {
                     return;
                 }
@@ -742,7 +742,7 @@ impl Music {
                 }
             }
             AppEvent::AuthFailed(error) => {
-                let mut d = self.data.lock().unwrap();
+                let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
                 if !d.auth_busy {
                     return;
                 }
@@ -771,7 +771,7 @@ pub async fn music_login(window: tauri::Window, app: tauri::AppHandle) -> Result
     allowed(&window, true)?;
     let m = Music::get(app)?;
     let (cancel, generation) = {
-        let mut d = m.data.lock().unwrap();
+        let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
         if d.auth_busy {
             return Err("Đang chờ đăng nhập. Hãy hoàn tất hoặc hủy phiên trước.".into());
         }
@@ -786,7 +786,7 @@ pub async fn music_login(window: tauri::Window, app: tauri::AppHandle) -> Result
     let forward = m.clone();
     std::thread::spawn(move || {
         while let Ok(event) = auth_rx.recv() {
-            if forward.data.lock().unwrap().auth_generation == generation {
+            if forward.data.lock().unwrap_or_else(|e| e.into_inner()).auth_generation == generation {
                 let _ = forward.tx.send(event);
             }
         }
@@ -810,7 +810,7 @@ pub async fn music_disconnect(window: tauri::Window, app: tauri::AppHandle) -> R
     allowed(&window, true)?;
     let m = Music::get(app)?;
     let (session, host) = {
-        let mut d = m.data.lock().unwrap();
+        let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
         d.auth_cancel.store(true, Ordering::Release);
         d.auth_generation += 1;
         d.auth_busy = false;
@@ -825,12 +825,12 @@ pub async fn music_disconnect(window: tauri::Window, app: tauri::AppHandle) -> R
     m.client.set_oauth_session_id(None).await;
     m.client.set_oauth_token(None).await;
     m.client.set_user_id(None).await;
-    let eng = m.engine.lock().unwrap().clone();
+    let eng = m.engine.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(e) = eng {
         e.stop();
     }
     {
-        let mut d = m.data.lock().unwrap();
+        let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
         d.loading = false;
         d.error.clear();
     }
@@ -853,8 +853,8 @@ pub async fn music_catalog(
         .network
         .try_acquire()
         .map_err(|_| "Đang tải nhiều yêu cầu. Hãy đợi một chút rồi thử lại.")?;
-    let user_id = m.data.lock().unwrap().account.user.as_ref().map(|u| u.id);
-    let previous_session = m.data.lock().unwrap().account.session.clone();
+    let user_id = m.data.lock().unwrap_or_else(|e| e.into_inner()).account.user.as_ref().map(|u| u.id);
+    let previous_session = m.data.lock().unwrap_or_else(|e| e.into_inner()).account.session.clone();
     let result:Result<Value,String> = async { match section.as_str(){
         "discover"=>{
             let mood = query.as_deref().unwrap_or("lofi chill");
@@ -916,10 +916,10 @@ pub async fn music_catalog(
         "likes"=>{
             let id=user_id.ok_or("Đăng nhập SoundCloud để xem bài yêu thích")?;
             let offset=offset.unwrap_or(0);
-            let cursor=if offset==0 { None } else { Some(m.likes_cursors.lock().unwrap().get(&(id,offset)).cloned().ok_or("Danh sách đã thay đổi, hãy tải lại từ đầu")?) };
+            let cursor=if offset==0 { None } else { Some(m.likes_cursors.lock().unwrap_or_else(|e| e.into_inner()).get(&(id,offset)).cloned().ok_or("Danh sách đã thay đổi, hãy tải lại từ đầu")?) };
             let (tracks,next)=m.client.fetch_likes(id,cursor.as_deref()).await?;
             {
-                let mut cursors=m.likes_cursors.lock().unwrap();
+                let mut cursors=m.likes_cursors.lock().unwrap_or_else(|e| e.into_inner());
                 if offset==0 { cursors.retain(|(user,_),_|*user!=id); }
                 if cursors.len()>100 { cursors.clear(); }
                 if let Some(ref href)=next { if !tracks.is_empty() { cursors.insert((id,offset+tracks.len()),href.clone()); } }
@@ -962,7 +962,7 @@ pub async fn music_catalog(
         .is_some_and(|e| e.contains("401") || e.to_lowercase().contains("session expired"))
     {
         let invalidate = {
-            let mut d = m.data.lock().unwrap();
+            let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
             if previous_session.is_some() && d.account.session == previous_session {
                 d.account = Account::default();
                 d.error =
@@ -1001,7 +1001,7 @@ pub async fn music_action(
     // that cache, so recover its canonical metadata before applying the action.
     if ["play", "enqueue", "play_next", "favorite", "add_playlist"].contains(&action.as_str()) {
         if let Some(id) = track_id {
-            let missing = find_track(&m.data.lock().unwrap(), id).is_none();
+            let missing = find_track(&m.data.lock().unwrap_or_else(|e| e.into_inner()), id).is_none();
             if missing {
                 let _permit = m.network.try_acquire()
                     .map_err(|_| "Đang tải nhạc, hãy đợi một chút rồi thử lại")?;
@@ -1014,7 +1014,7 @@ pub async fn music_action(
     }
     match action.as_str() {
         "play" | "enqueue" | "play_next" => {
-            let mut d = m.data.lock().unwrap();
+            let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
             let resolve = |id: &u64| {
                 d.catalog
                     .get(id)
@@ -1079,7 +1079,7 @@ pub async fn music_action(
                     }
                 }
             }
-            let eng = m.engine.lock().unwrap().clone();
+            let eng = m.engine.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(e) = eng {
                 e.seek_async(m.client.clone(), p);
             }
@@ -1089,18 +1089,18 @@ pub async fn music_action(
                 .filter(|v| v.is_finite())
                 .ok_or("Âm lượng không hợp lệ")?
                 .clamp(0.0, 1.0) as f32;
-            m.data.lock().unwrap().volume = v;
-            let eng = m.engine.lock().unwrap().clone();
+            m.data.lock().unwrap_or_else(|e| e.into_inner()).volume = v;
+            let eng = m.engine.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(e) = eng {
                 e.set_volume(v);
             }
         }
         "repeat" => {
-            let mut d = m.data.lock().unwrap();
+            let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
             d.repeat = !d.repeat;
         }
         "shuffle" => {
-            let mut d = m.data.lock().unwrap();
+            let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
             d.shuffle = !d.shuffle;
             if d.shuffle {
                 let seed = std::time::SystemTime::now()
@@ -1116,7 +1116,7 @@ pub async fn music_action(
             if !matches!(src.as_str(), "auto" | "island" | "system") {
                 return Err("Nguồn nhạc không hợp lệ".into());
             }
-            let mut d = m.data.lock().unwrap();
+            let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
             let previous = d.library.clone();
             d.library.source_mode = src.clone();
             d.library.prefer_island = src == "island";
@@ -1127,7 +1127,7 @@ pub async fn music_action(
         }
         "favorite" => {
             let id = track_id.ok_or("Thiếu bài hát")?;
-            let mut d = m.data.lock().unwrap();
+            let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
             let previous = d.library.clone();
             if d.library.favorites.iter().any(|t| t.id == id) {
                 d.library.favorites.retain(|t| t.id != id);
@@ -1151,7 +1151,7 @@ pub async fn music_action(
             if title.is_empty() {
                 return Err("Hãy đặt tên playlist".into());
             }
-            let mut d = m.data.lock().unwrap();
+            let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
             let previous = d.library.clone();
             if d.library.playlists.len() >= 30 {
                 return Err("Tối đa 30 playlist trên Nimovay".into());
@@ -1165,7 +1165,7 @@ pub async fn music_action(
         }
         "add_playlist" => {
             let id = track_id.ok_or("Thiếu bài hát")?;
-            let mut d = m.data.lock().unwrap();
+            let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
             let previous = d.library.clone();
             let t = d
                 .catalog
@@ -1193,7 +1193,7 @@ pub async fn music_action(
             let index = value
                 .filter(|v| v.is_finite() && *v >= 0.0)
                 .ok_or("Thiếu vị trí")? as usize;
-            let mut d = m.data.lock().unwrap();
+            let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
             if index >= d.queue.len() {
                 return Err("Hàng đợi đã thay đổi".into());
             }
@@ -1208,7 +1208,7 @@ pub async fn music_action(
             }
         }
         "clear_cache" => {
-            let eng = m.engine.lock().unwrap().clone();
+            let eng = m.engine.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(e) = eng {
                 e.clear_cache()?;
             }
@@ -1323,7 +1323,7 @@ pub fn transport_internal(action: &str, value: Option<f64>) -> Result<bool, Stri
         "prev" => m.step(-1),
         "play_pause" => m.toggle(),
         "shuffle" => {
-            let mut d = m.data.lock().unwrap();
+            let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
             d.shuffle = !d.shuffle;
             if d.shuffle {
                 let seed = std::time::SystemTime::now()
@@ -1345,7 +1345,7 @@ pub fn transport_internal(action: &str, value: Option<f64>) -> Result<bool, Stri
                         }
                     }
                 }
-                let eng = m.engine.lock().unwrap().clone();
+                let eng = m.engine.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if let Some(e) = eng {
                     e.seek_async(m.client.clone(), v);
                 }
@@ -1734,7 +1734,7 @@ pub async fn music_set_eq(
     let mut bands = [0.0; 10];
     bands.copy_from_slice(&gains);
     {
-        let mut d = m.data.lock().unwrap();
+        let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
         let previous = d.library.clone();
         d.library.eq_enabled = enabled;
         d.library.eq_gains = bands;

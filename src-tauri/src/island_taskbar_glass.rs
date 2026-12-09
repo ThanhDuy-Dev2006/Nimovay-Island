@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::fs::OpenOptions;
@@ -20,7 +21,7 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
 use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH,
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
@@ -468,8 +469,8 @@ impl LiveNativeBackend {
         }
 
         let source_dll = resolve_trusted_tap_source(&self.resource_dir)?;
-        let staged_path = stage_tap_dll(&source_dll, &self.data_dir)?;
-        let loaded = load_staged_tap_dll(&staged_path)?;
+        let (staged_path, expected_sha256) = stage_tap_dll(&source_dll, &self.data_dir)?;
+        let loaded = load_staged_tap_dll(&staged_path, &expected_sha256)?;
         let arc = Arc::new(loaded);
         *guard = Some(Arc::clone(&arc));
         Ok(arc)
@@ -2215,16 +2216,39 @@ fn resolve_trusted_tap_source(resource_dir: &Path) -> Result<PathBuf, String> {
     Err("Không tìm thấy tệp island-taskbar-tap.dll trong thư mục tài nguyên tin cậy".to_string())
 }
 
-fn short_digest_hex(bytes: &[u8]) -> String {
-    let mut h1: u64 = 0xcbf29ce484222325;
-    let mut h2: u64 = 0x84222325cbf29ce4;
-    for (i, &b) in bytes.iter().enumerate() {
-        h1 ^= b as u64;
-        h1 = h1.wrapping_mul(0x100000001b3);
-        h2 ^= (b as u64).wrapping_add((i as u64) & 0xFF);
-        h2 = h2.wrapping_mul(0x9e3779b97f4a7c15);
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{:02x}", b);
     }
-    format!("{:08x}{:08x}", (h1 ^ (h1 >> 32)) as u32, (h2 ^ (h2 >> 32)) as u32)
+    out
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut f = OpenOptions::new()
+        .read(true)
+        .open(path)
+        .map_err(|e| format!("Không thể mở {} để xác minh SHA-256: {}", path.display(), e))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("Lỗi đọc {} khi xác minh SHA-256: {}", path.display(), e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{:02x}", b);
+    }
+    Ok(out)
 }
 
 fn tap_cache_dir(fallback_data_dir: &Path) -> PathBuf {
@@ -2237,7 +2261,7 @@ fn tap_cache_dir(fallback_data_dir: &Path) -> PathBuf {
     fallback_data_dir.join("tap_cache")
 }
 
-fn stage_tap_dll(source_dll: &Path, fallback_data_dir: &Path) -> Result<PathBuf, String> {
+fn stage_tap_dll(source_dll: &Path, fallback_data_dir: &Path) -> Result<(PathBuf, String), String> {
     validate_absolute_no_traversal(source_dll)?;
     let mut bytes = Vec::new();
     {
@@ -2252,9 +2276,10 @@ fn stage_tap_dll(source_dll: &Path, fallback_data_dir: &Path) -> Result<PathBuf,
         return Err("Tệp island-taskbar-tap.dll không hợp lệ".to_string());
     }
 
-    let hash = short_digest_hex(&bytes);
+    let full_sha256 = sha256_hex(&bytes);
+    let short_hash = &full_sha256[..16];
     let ver = env!("CARGO_PKG_VERSION");
-    let staged_name = format!("island-taskbar-tap-{}-{}.dll", ver, hash);
+    let staged_name = format!("island-taskbar-tap-{}-{}.dll", ver, short_hash);
     let cache_dir = tap_cache_dir(fallback_data_dir);
     std::fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
     let clean_cache = strip_verbatim_drive_prefix(
@@ -2263,12 +2288,16 @@ fn stage_tap_dll(source_dll: &Path, fallback_data_dir: &Path) -> Result<PathBuf,
     validate_absolute_no_traversal(&clean_cache)?;
 
     let staged_path = clean_cache.join(&staged_name);
-    let needs_write = match std::fs::metadata(&staged_path) {
-        Ok(meta) => meta.len() != bytes.len() as u64,
+    let needs_write = match sha256_file_hex(&staged_path) {
+        Ok(existing_hash) => existing_hash != full_sha256,
         Err(_) => true,
     };
     if needs_write {
         atomic_write_file(&staged_path, &bytes)?;
+        let verified = sha256_file_hex(&staged_path)?;
+        if verified != full_sha256 {
+            return Err("Mã kiểm tra SHA-256 của DLL đã sao chép không khớp".to_string());
+        }
     }
 
     // Best-effort cleanup of older unlocked staged copies; Explorer-pinned ones stay until restart.
@@ -2286,16 +2315,24 @@ fn stage_tap_dll(source_dll: &Path, fallback_data_dir: &Path) -> Result<PathBuf,
         }
     }
 
-    Ok(staged_path)
+    Ok((staged_path, full_sha256))
 }
 
-fn load_staged_tap_dll(staged_path: &Path) -> Result<LoadedTapDll, String> {
+fn load_staged_tap_dll(staged_path: &Path, expected_sha256: &str) -> Result<LoadedTapDll, String> {
+    validate_absolute_no_traversal(staged_path)?;
+    let actual_sha256 = sha256_file_hex(staged_path)?;
+    if actual_sha256 != expected_sha256 {
+        return Err(format!(
+            "Phát hiện tệp DLL Taskbar TAP bị thay đổi trước khi nạp ({})",
+            staged_path.display()
+        ));
+    }
     let wide = path_to_wide_null(staged_path)?;
     let module = unsafe {
         LoadLibraryExW(
             PCWSTR(wide.as_ptr()),
             None,
-            LOAD_WITH_ALTERED_SEARCH_PATH,
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
         )
     }
     .map_err(|e| format!("Không thể nạp DLL {}: {}", staged_path.display(), e))?;
@@ -3199,5 +3236,37 @@ mod tests {
         assert_eq!(mock.apply_count(), 0);
         ctrl.shutdown_and_restore().expect("shutdown succeeds without probe");
         assert_eq!(mock.apply_count(), 0);
+    }
+
+    #[test]
+    fn test_tap_dll_tamper_detection_rewrites_same_size_modified_dll() {
+        let tmp = TempTestDir::new("tap_sha256");
+        let src_dll = tmp.0.join("island-taskbar-tap.dll");
+        let mut payload = vec![0x41u8; 2048];
+        payload[0] = b'M';
+        payload[1] = b'Z';
+        std::fs::write(&src_dll, &payload).unwrap();
+
+        let (staged, expected_hash) = stage_tap_dll(&src_dll, &tmp.0).expect("initial stage ok");
+        assert!(staged.is_file());
+        assert_eq!(sha256_file_hex(&staged).unwrap(), expected_hash);
+
+        // Tamper 1 byte in staged file while keeping exact byte length
+        let mut tampered = std::fs::read(&staged).unwrap();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        std::fs::write(&staged, &tampered).unwrap();
+        assert_eq!(
+            std::fs::metadata(&staged).unwrap().len(),
+            payload.len() as u64
+        );
+
+        // Pre-load verification must reject tampered file
+        assert!(load_staged_tap_dll(&staged, &expected_hash).is_err());
+
+        // Re-staging must detect SHA-256 mismatch despite identical size and restore clean bytes
+        let (re_staged, re_hash) = stage_tap_dll(&src_dll, &tmp.0).expect("re-stage restores");
+        assert_eq!(re_staged, staged);
+        assert_eq!(sha256_file_hex(&re_staged).unwrap(), re_hash);
     }
 }

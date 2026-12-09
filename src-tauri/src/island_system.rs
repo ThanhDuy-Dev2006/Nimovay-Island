@@ -34,7 +34,7 @@ use windows::Win32::System::Time::{
     TzSpecificLocalTimeToSystemTime,
 };
 use windows::Win32::System::Variant::{
-    VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_UI1, VT_UI4,
+    VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BSTR, VT_UI1, VT_UI4,
 };
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
@@ -91,13 +91,44 @@ fn read_radios_sync() -> RadioSnapshot {
     snap
 }
 
+struct AtomicFlagReset(&'static std::sync::atomic::AtomicBool);
+impl Drop for AtomicFlagReset {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+static RADIO_READ_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static RADIO_SET_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static CAL_READ_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub fn get_radio_states() -> RadioSnapshot {
+    if RADIO_READ_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return RadioSnapshot::default();
+    }
     let (tx, rx) = std::sync::mpsc::channel();
-    let _ = std::thread::Builder::new()
+    if std::thread::Builder::new()
         .name("island-radios".into())
         .spawn(move || {
+            let _reset = AtomicFlagReset(&RADIO_READ_IN_FLIGHT);
             let _ = tx.send(read_radios_sync());
-        });
+        })
+        .is_err()
+    {
+        RADIO_READ_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+        return RadioSnapshot::default();
+    }
     rx.recv_timeout(Duration::from_millis(2500)).unwrap_or_default()
 }
 
@@ -108,10 +139,22 @@ pub fn set_radio_state(kind: &str, on: bool) -> Result<RadioSnapshot, String> {
         "bluetooth" => RadioKind::Bluetooth,
         _ => return Err("Loại radio không hợp lệ".into()),
     };
+    if RADIO_SET_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return Err("Đang xử lý yêu cầu bật/tắt kết nối trước đó".into());
+    }
     let (tx, rx) = std::sync::mpsc::channel();
-    let _ = std::thread::Builder::new()
+    if std::thread::Builder::new()
         .name("island-radio-set".into())
         .spawn(move || {
+            let _reset = AtomicFlagReset(&RADIO_SET_IN_FLIGHT);
             let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
             let _ = Radio::RequestAccessAsync().and_then(|op| op.join());
             if let Ok(list) = Radio::GetRadiosAsync().and_then(|op| op.join()) {
@@ -130,7 +173,12 @@ pub fn set_radio_state(kind: &str, on: bool) -> Result<RadioSnapshot, String> {
                 unsafe { CoUninitialize() };
             }
             let _ = tx.send(snap);
-        });
+        })
+        .is_err()
+    {
+        RADIO_SET_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+        return Err("Không thể khởi tạo tác vụ điều khiển radio".into());
+    }
     rx.recv_timeout(Duration::from_millis(3500))
         .map_err(|_| "Quá thời gian bật/tắt kết nối không dây".to_string())
 }
@@ -221,9 +269,12 @@ pub fn current_wifi_link() -> (String, u8) {
         let mut res = (String::new(), 0u8);
         let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
         if WlanEnumInterfaces(h, None, &mut list) == 0 && !list.is_null() {
-            let l = &*list;
-            for i in 0..l.dwNumberOfItems as usize {
-                let info = &*l.InterfaceInfo.as_ptr().add(i);
+            let count = std::ptr::addr_of!((*list).dwNumberOfItems).read_unaligned() as usize;
+            let items = std::slice::from_raw_parts(
+                std::ptr::addr_of!((*list).InterfaceInfo) as *const WLAN_INTERFACE_INFO,
+                count,
+            );
+            for info in items {
                 if info.isState != wlan_interface_state_connected {
                     continue;
                 }
@@ -239,13 +290,15 @@ pub fn current_wifi_link() -> (String, u8) {
                     None,
                 );
                 if rc == 0 && !data.is_null() {
-                    let attrs = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
-                    let s = &attrs.wlanAssociationAttributes.dot11Ssid;
-                    let n = (s.uSSIDLength as usize).min(32);
-                    let name = String::from_utf8_lossy(&s.ucSSID[..n]).to_string();
-                    let q = attrs.wlanAssociationAttributes.wlanSignalQuality.min(100) as u8;
-                    if !name.is_empty() {
-                        res = (name, wifi_bars_from_signal(q));
+                    if (size as usize) >= std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
+                        let attrs = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
+                        let s = &attrs.wlanAssociationAttributes.dot11Ssid;
+                        let n = (s.uSSIDLength as usize).min(32);
+                        let name = String::from_utf8_lossy(&s.ucSSID[..n]).to_string();
+                        let q = attrs.wlanAssociationAttributes.wlanSignalQuality.min(100) as u8;
+                        if !name.is_empty() {
+                            res = (name, wifi_bars_from_signal(q));
+                        }
                     }
                     WlanFreeMemory(data);
                     if !res.0.is_empty() {
@@ -266,9 +319,12 @@ fn saved_wifi_profiles(h: HANDLE, guids: &[GUID]) -> Vec<String> {
         unsafe {
             let mut list: *mut WLAN_PROFILE_INFO_LIST = std::ptr::null_mut();
             if WlanGetProfileList(h, g, None, &mut list) == 0 && !list.is_null() {
-                let l = &*list;
-                for i in 0..l.dwNumberOfItems as usize {
-                    let info = &*l.ProfileInfo.as_ptr().add(i);
+                let count = std::ptr::addr_of!((*list).dwNumberOfItems).read_unaligned() as usize;
+                let items = std::slice::from_raw_parts(
+                    std::ptr::addr_of!((*list).ProfileInfo) as *const WLAN_PROFILE_INFO,
+                    count,
+                );
+                for info in items {
                     let name = wide_to_string(&info.strProfileName);
                     if !name.is_empty() && !out.contains(&name) {
                         out.push(name);
@@ -292,9 +348,12 @@ pub fn scan_wifi_networks(trigger_rescan: bool) -> WifiScanResult {
         let mut guids = Vec::new();
         let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
         if WlanEnumInterfaces(h, None, &mut list) == 0 && !list.is_null() {
-            let l = &*list;
-            for i in 0..l.dwNumberOfItems as usize {
-                let info = &*l.InterfaceInfo.as_ptr().add(i);
+            let count = std::ptr::addr_of!((*list).dwNumberOfItems).read_unaligned() as usize;
+            let items = std::slice::from_raw_parts(
+                std::ptr::addr_of!((*list).InterfaceInfo) as *const WLAN_INTERFACE_INFO,
+                count,
+            );
+            for info in items {
                 guids.push(info.InterfaceGuid);
                 if info.isState == wlan_interface_state_connected {
                     scan.connected = true;
@@ -318,9 +377,12 @@ pub fn scan_wifi_networks(trigger_rescan: bool) -> WifiScanResult {
                 scan.denied = true;
             }
             if rc == 0 && !avail.is_null() {
-                let l = &*avail;
-                for i in 0..l.dwNumberOfItems as usize {
-                    let n = &*l.Network.as_ptr().add(i);
+                let count = std::ptr::addr_of!((*avail).dwNumberOfItems).read_unaligned() as usize;
+                let items = std::slice::from_raw_parts(
+                    std::ptr::addr_of!((*avail).Network) as *const WLAN_AVAILABLE_NETWORK,
+                    count,
+                );
+                for n in items {
                     let len = (n.dot11Ssid.uSSIDLength as usize).min(32);
                     let profile = wide_to_string(&n.strProfileName);
                     raw.push(WifiNetwork {
@@ -383,9 +445,10 @@ pub fn connect_wifi_network(ssid: &str, profile: Option<String>) -> Result<(), S
         let mut guid: Option<GUID> = None;
         let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
         if WlanEnumInterfaces(h, None, &mut list) == 0 && !list.is_null() {
-            let l = &*list;
-            if l.dwNumberOfItems > 0 {
-                guid = Some((*l.InterfaceInfo.as_ptr()).InterfaceGuid);
+            let count = std::ptr::addr_of!((*list).dwNumberOfItems).read_unaligned() as usize;
+            if count > 0 {
+                let first = std::ptr::addr_of!((*list).InterfaceInfo) as *const WLAN_INTERFACE_INFO;
+                guid = Some((*first).InterfaceGuid);
             }
             WlanFreeMemory(list as *const _);
         }
@@ -400,8 +463,13 @@ pub fn connect_wifi_network(ssid: &str, profile: Option<String>) -> Result<(), S
             ucSSID: [0; 32],
         };
         dot.ucSSID[..bytes.len().min(32)].copy_from_slice(&bytes[..bytes.len().min(32)]);
+        let explicit_profile = profile.is_some();
         let prof_name = profile.unwrap_or_else(|| ssid.to_string());
         let has_prof = saved_wifi_profiles(h, &[g]).iter().any(|p| p == &prof_name);
+        if explicit_profile && !has_prof {
+            let _ = WlanCloseHandle(h, None);
+            return Err("Không tìm thấy hồ sơ Wi-Fi đã lưu cho mạng này".into());
+        }
         let prof_wide: Vec<u16> = prof_name.encode_utf16().chain(std::iter::once(0)).collect();
         let params = WLAN_CONNECTION_PARAMETERS {
             wlanConnectionMode: if has_prof {
@@ -830,22 +898,24 @@ unsafe fn wmi_set_brightness(p: u8) -> bool {
                 let Some(inst) = objs[0].as_ref() else { continue };
                 let mut path_v = VARIANT::default();
                 if inst.Get(w!("__RELPATH"), 0, &mut path_v, None, None).is_ok() {
-                    let path_s = path_v.Anonymous.Anonymous.Anonymous.bstrVal.to_string();
-                    if !path_s.is_empty() {
-                        let path_bstr = BSTR::from(&path_s);
-                        if svc
-                            .ExecMethod(
-                                &path_bstr,
-                                &BSTR::from("WmiSetBrightness"),
-                                Default::default(),
-                                None,
-                                &in_params,
-                                None,
-                                None,
-                            )
-                            .is_ok()
-                        {
-                            set_any = true;
+                    if path_v.Anonymous.Anonymous.vt == VT_BSTR {
+                        let path_s = path_v.Anonymous.Anonymous.Anonymous.bstrVal.to_string();
+                        if !path_s.is_empty() {
+                            let path_bstr = BSTR::from(&path_s);
+                            if svc
+                                .ExecMethod(
+                                    &path_bstr,
+                                    &BSTR::from("WmiSetBrightness"),
+                                    Default::default(),
+                                    None,
+                                    &in_params,
+                                    None,
+                                    None,
+                                )
+                                .is_ok()
+                            {
+                                set_any = true;
+                            }
                         }
                     }
                     let _ = VariantClear(&mut path_v);
@@ -1171,10 +1241,22 @@ pub fn get_calendar_agenda(year: i32, month: u32, day: u32) -> CalendarAgendaRes
     };
     use windows::Foundation::TimeSpan;
 
+    if CAL_READ_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return CalendarAgendaResult::default();
+    }
     let (tx, rx) = std::sync::mpsc::channel();
-    let _ = std::thread::Builder::new()
+    if std::thread::Builder::new()
         .name("island-cal".into())
         .spawn(move || {
+            let _reset = AtomicFlagReset(&CAL_READ_IN_FLIGHT);
             let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
             let mut out = CalendarAgendaResult::default();
             if let Ok(op) = AppointmentManager::RequestStoreAsync(AppointmentStoreAccessType::AllCalendarsReadOnly) {
@@ -1241,7 +1323,12 @@ pub fn get_calendar_agenda(year: i32, month: u32, day: u32) -> CalendarAgendaRes
                 unsafe { CoUninitialize() };
             }
             let _ = tx.send(out);
-        });
+        })
+        .is_err()
+    {
+        CAL_READ_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+        return CalendarAgendaResult::default();
+    }
     rx.recv_timeout(Duration::from_millis(2800)).unwrap_or_default()
 }
 
@@ -1331,13 +1418,7 @@ fn shell_open(target: &str, params: &str, show_cmd: i32) {
 }
 
 fn system_tool_path(exe: &str) -> String {
-    if let Some(root) = std::env::var_os("SystemRoot") {
-        let p = std::path::Path::new(&root).join("System32").join(exe);
-        if p.is_file() {
-            return p.to_string_lossy().to_string();
-        }
-    }
-    exe.to_string()
+    crate::system32_binary(exe).to_string_lossy().to_string()
 }
 
 pub(crate) fn is_allowed_ms_settings_uri(s: &str) -> bool {
@@ -1392,8 +1473,8 @@ pub fn run_system_action(action: &str) -> Result<(), String> {
         "start_menu" => send_key_chord(&[0x5B]),                   // LWin
         "sound_flyout" => send_key_chord(&[0x5B, 0x11, 0x56]),     // Win+Ctrl+V
         "task_manager" => shell_open(&system_tool_path("taskmgr.exe"), "", SW_SHOWNORMAL.0),
-        "calculator" => shell_open("calc.exe", "", SW_SHOWNORMAL.0),
-        "notepad" => shell_open("notepad.exe", "", SW_SHOWNORMAL.0),
+        "calculator" => shell_open(&system_tool_path("calc.exe"), "", SW_SHOWNORMAL.0),
+        "notepad" => shell_open(&system_tool_path("notepad.exe"), "", SW_SHOWNORMAL.0),
         "win_settings" => shell_open("ms-settings:", "", SW_SHOWNORMAL.0),
         "ms_store" => shell_open("ms-windows-store:", "", SW_SHOWNORMAL.0),
         "open_recycle_bin" => shell_open("shell:RecycleBinFolder", "", SW_SHOWNORMAL.0),
@@ -1450,84 +1531,7 @@ pub fn is_newer_version(candidate: &str, current: &str) -> bool {
     }
 }
 
-#[allow(dead_code)]
-pub fn check_app_update(repo: Option<String>, current_ver: &str) -> UpdateCheckResult {
-    let Some(repo_slug) = repo
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && s.contains('/') && !s.contains(".."))
-    else {
-        return UpdateCheckResult {
-            current: current_ver.to_string(),
-            latest: current_ver.to_string(),
-            has_update: false,
-            page_url: String::new(),
-            notes: String::new(),
-            error: Some("Chưa cấu hình kho phát hành cập nhật".into()),
-        };
-    };
-    let api_url = format!("https://api.github.com/repos/{repo_slug}/releases/latest");
-    let out = std::process::Command::new("curl")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args([
-            "-s",
-            "-L",
-            "--connect-timeout",
-            "4",
-            "--max-time",
-            "10",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-A",
-            "Nimovay/1.0.1",
-            &api_url,
-        ])
-        .output();
-    match out {
-        Ok(o) if o.status.success() => {
-            if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&o.stdout) {
-                if let Some(tag) = json.get("tag_name").and_then(|v| v.as_str()) {
-                    let clean = tag.trim_start_matches(['v', 'V']).to_string();
-                    let page_url = json
-                        .get("html_url")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let notes = json
-                        .get("body")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .chars()
-                        .take(320)
-                        .collect();
-                    return UpdateCheckResult {
-                        current: current_ver.to_string(),
-                        latest: clean.clone(),
-                        has_update: is_newer_version(&clean, current_ver),
-                        page_url,
-                        notes,
-                        error: None,
-                    };
-                }
-            }
-            UpdateCheckResult {
-                current: current_ver.to_string(),
-                latest: current_ver.to_string(),
-                has_update: false,
-                page_url: format!("https://github.com/{repo_slug}/releases"),
-                notes: String::new(),
-                error: Some("Chưa có bản phát hành công khai trên GitHub".into()),
-            }
-        }
-        _ => UpdateCheckResult {
-            current: current_ver.to_string(),
-            latest: current_ver.to_string(),
-            has_update: false,
-            page_url: String::new(),
-            notes: String::new(),
-            error: Some("Không thể kết nối GitHub Releases".into()),
-        },
-    }
-}
+// Legacy check_app_update đã được thay thế bởi island_updater::check_app_update_async.
 
 #[cfg(test)]
 mod tests {

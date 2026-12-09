@@ -485,10 +485,10 @@ async fn fetch_segment_with_retry(client: &Client, url: &str) -> Result<Vec<u8>,
 }
 
 async fn fetch_hls_aes_key(sc: &SoundCloudClient, key_url: &str) -> Result<[u8; 16], String> {
-    let parsed = Url::parse(key_url).ok();
+    let parsed = Url::parse(key_url).map_err(|_| "Invalid HLS key URL".to_string())?;
+    crate::motly::api::verify_public_https_dns(&parsed)?;
     let host = parsed
-        .as_ref()
-        .and_then(|u| u.host_str())
+        .host_str()
         .unwrap_or("")
         .to_ascii_lowercase();
 
@@ -500,9 +500,10 @@ async fn fetch_hls_aes_key(sc: &SoundCloudClient, key_url: &str) -> Result<[u8; 
         }
     }
 
-    let is_sc_host = host.ends_with("soundcloud.com") || host.ends_with("soundcloud.cloud");
+    let is_sc_host = crate::motly::api::is_soundcloud_auth_url(&parsed);
     let mut req = if is_sc_host {
-        sc.http.get(&target)
+        // Do not follow cross-domain redirects when attaching Authorization: OAuth
+        sc.no_redirect_http.get(&target)
     } else {
         sc.media_http.get(&target)
     };
@@ -517,6 +518,9 @@ async fn fetch_hls_aes_key(sc: &SoundCloudClient, key_url: &str) -> Result<[u8; 
         .map_err(|e| format!("HLS key request failed: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("HLS key HTTP {}", resp.status()));
+    }
+    if resp.content_length().is_some_and(|n| n > 256) {
+        return Err("Invalid AES-128 key content length".to_string());
     }
     let bytes = resp
         .bytes()

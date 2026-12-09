@@ -259,6 +259,7 @@ struct WallpaperEngineHandle {
 }
 
 static WALLPAPER_APP_EXITING: AtomicBool = AtomicBool::new(false);
+static WALLPAPER_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
 static WALLPAPER_ENGINES: Mutex<Option<HashMap<String, WallpaperEngineHandle>>> = Mutex::new(None);
 static WALLPAPER_STATUSES: Mutex<Option<HashMap<String, VideoWallpaperStatus>>> = Mutex::new(None);
 static FULLSCREEN_MONITOR_IDS: Mutex<Option<BTreeSet<String>>> = Mutex::new(None);
@@ -364,12 +365,18 @@ impl Drop for ComGuard {
 
 pub fn clean_windows_path_string(path: &Path) -> String {
     let raw = path.to_string_lossy().to_string();
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{}", rest)
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+    if raw.starts_with(r"\\?\UNC\") || raw.starts_with(r"\\?\unc\") {
+        return String::new();
+    }
+    let clean = if let Some(rest) = raw.strip_prefix(r"\\?\") {
         rest.to_string()
     } else {
         raw
+    };
+    if crate::island_search::is_unc_or_device_path(&clean) {
+        String::new()
+    } else {
+        clean
     }
 }
 
@@ -390,6 +397,9 @@ unsafe fn pwstr_to_string_and_free(pw: PWSTR) -> String {
 }
 
 pub fn validate_static_image_file(path: &Path) -> Result<(), String> {
+    if clean_windows_path_string(path).is_empty() {
+        return Err("Không hỗ trợ đường dẫn mạng UNC hoặc thiết bị cho ảnh tĩnh".to_string());
+    }
     if !path.is_file() {
         return Err(format!("Không tìm thấy tệp ảnh tĩnh: {}", path.display()));
     }
@@ -436,6 +446,9 @@ pub fn validate_static_image_file(path: &Path) -> Result<(), String> {
 }
 
 pub fn validate_video_file(path: &Path) -> Result<(), String> {
+    if clean_windows_path_string(path).is_empty() {
+        return Err("Không hỗ trợ đường dẫn mạng UNC hoặc thiết bị cho tệp video".to_string());
+    }
     if !path.is_file() {
         return Err(format!(
             "Không tìm thấy tệp video (có thể đã bị di chuyển hoặc xóa): {}",
@@ -1595,7 +1608,7 @@ impl SharedVideoDecoder {
         let join = std::thread::Builder::new()
             .name("island-video-decoder".to_string())
             .spawn(move || {
-                let init_res: Result<(u32, u32, [ID3D11Texture2D; 2], MfMediaEngineSetup, ComGuard, MfGuard), String> = (|| {
+                let init_res: Result<(u32, u32, [ID3D11Texture2D; 2], ComGuard, MfGuard, MfMediaEngineSetup), String> = (|| {
                     let com = ComGuard::init_multithreaded()?;
                     unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }
                         .map_err(|e| format!("MFStartup failed: {}", e))?;
@@ -1663,15 +1676,17 @@ impl SharedVideoDecoder {
                     };
                     let tex0 = make_slot()?;
                     let tex1 = make_slot()?;
-                    Ok((tex_w, tex_h, [tex0, tex1], setup, com, mf))
+                    Ok((tex_w, tex_h, [tex0, tex1], com, mf, setup))
                 })();
 
                 match init_res {
-                    Ok((tex_w, tex_h, textures, setup, _com, _mf)) => {
+                    Ok((tex_w, tex_h, textures, _com, _mf, setup)) => {
                         if init_tx.send(Ok((tex_w, tex_h, textures))).is_err() {
+                            drop(setup);
                             return;
                         }
                         let Ok(core) = core_rx.recv() else {
+                            drop(setup);
                             return;
                         };
                         run_shared_decoder_loop(&core, setup);
@@ -3422,6 +3437,7 @@ pub fn start_video_wallpaper_for_monitor(
         return Err("Kích thước màn hình không hợp lệ".to_string());
     }
 
+    let _lifecycle_guard = WALLPAPER_LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mon_key = normalize_monitor_key(monitor_id, monitor_index);
     stop_video_wallpaper_for_monitor(&mon_key);
 
@@ -3440,6 +3456,9 @@ pub fn start_video_wallpaper_for_monitor(
 
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let path_str = clean_windows_path_string(&abs);
+    if path_str.is_empty() {
+        return Err("Đường dẫn tệp video không hợp lệ".to_string());
+    }
     cache_validated_video_metadata(&path_str, &abs);
     let motion_owned = motion_kind.to_string();
 
@@ -3521,7 +3540,7 @@ pub fn start_video_wallpaper_for_monitor(
                 update_monitor_status(&mon_key, fallback_status.clone());
                 fallback_status
             };
-            if let Ok(mut guard) = WALLPAPER_ENGINES.lock() {
+            let replaced = if let Ok(mut guard) = WALLPAPER_ENGINES.lock() {
                 let map = guard.get_or_insert_with(HashMap::new);
                 map.insert(
                     mon_key,
@@ -3534,7 +3553,15 @@ pub fn start_video_wallpaper_for_monitor(
                         done_signal,
                         join_handle: Some(join),
                     },
-                );
+                )
+            } else {
+                stop_flag.store(true, Ordering::SeqCst);
+                notify_engine_wake(&wake_cv);
+                let _ = join.join();
+                return Err("Không thể khóa trạng thái bộ phát video nền".to_string());
+            };
+            if let Some(old) = replaced {
+                join_engine_handle(old);
             }
             Ok(status)
         }

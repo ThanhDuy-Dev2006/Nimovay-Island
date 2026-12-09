@@ -8576,3 +8576,22 @@ the following restrictions:
 
 ---
 
+
+## Bundled Fonts & Direct Application Dependencies Addendum
+
+### Bundled Fonts (`src/fonts/`)
+- `rubik-distressed-latin.woff2` — Rubik Distressed (SIL Open Font License 1.1, see `src/fonts/OFL.txt`).
+- `windsong-latin.woff2`, `windsong-vietnamese.woff2` — Windsong (SIL Open Font License 1.1, see `src/fonts/OFL.txt`).
+
+### Clean-Room Vietnamese Lunar Calendar (`src/vn-lunar.js`)
+- Clean-room astronomical solar/lunar calculation implemented specifically for Nimovay based on Jean Meeus *Astronomical Algorithms* (UTC+7), licensed under `GPL-3.0-only` (matching repository `LICENSE`).
+
+### Direct Rust Application Dependencies (`src-tauri/Cargo.toml`)
+- `tauri`, `tauri-build`, `tauri-plugin-opener` (Apache-2.0 OR MIT)
+- `windows`, `windows-sys`, `webview2-com` (Apache-2.0 OR MIT)
+- `tokio`, `reqwest`, `futures-util`, `serde`, `serde_json`, `url`, `urlencoding`, `regex`, `directories`, `winreg`, `webbrowser` (Apache-2.0 OR MIT)
+- `sha2`, `ed25519-dalek` (Apache-2.0 OR MIT / BSD-3-Clause)
+- `rodio`, `cpal`, `ogg`, `crossbeam-channel`, `unicode-normalization` (Apache-2.0 OR MIT)
+- `opus-decoder` (BSD-3-Clause)
+
+Full transitive dependency license audit output is recorded via `Cargo.lock` / `cargo metadata` at build time.

@@ -145,6 +145,7 @@ struct UpdaterRuntimeState {
     total_bytes: u64,
     staged_version: Option<String>,
     staged_path: Option<PathBuf>,
+    staged_sha256: Option<String>,
     staged_asset_name: Option<String>,
     staged_install_mode: Option<InstallMode>,
     last_check: Option<UpdateCheckResult>,
@@ -504,11 +505,30 @@ pub fn verify_downloaded_file(
     Ok(())
 }
 
+pub fn is_allowed_update_redirect_url(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    ALLOWED_UPDATE_HOSTS.iter().any(|allowed| host == *allowed)
+}
+
 fn build_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(6))
         .timeout(Duration::from_secs(180))
         .user_agent(format!("Nimovay/{}", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 6 {
+                return attempt.error("Quá nhiều lần chuyển hướng khi tải bản cập nhật");
+            }
+            if !is_allowed_update_redirect_url(attempt.url()) {
+                return attempt.error("Chuyển hướng tới nguồn không nằm trong danh sách tin cậy");
+            }
+            attempt.follow()
+        }))
         .build()
         .map_err(|e| format!("Không thể khởi tạo HTTP client: {e}"))
 }
@@ -732,16 +752,33 @@ pub fn sanitize_ps_single_quoted(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "''"))
 }
 
+fn compute_file_sha256_hex(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file = File::open(path).map_err(|e| format!("Không thể mở gói cập nhật: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("Lỗi đọc gói cập nhật: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(encode_hex(&hasher.finalize()))
+}
+
 pub fn build_installed_updater_ps1(
     app_pid: u32,
     installer_path: &Path,
+    expected_sha256: &str,
     relaunch_exe: &Path,
     needs_elevation: bool,
 ) -> String {
     let inst_q = sanitize_ps_single_quoted(&installer_path.to_string_lossy());
     let exe_q = sanitize_ps_single_quoted(&relaunch_exe.to_string_lossy());
+    let hash_q = sanitize_ps_single_quoted(&expected_sha256.trim().to_ascii_lowercase());
     let run_stmt = if needs_elevation {
-        "$proc = Start-Process -FilePath $inst -Verb RunAs -Wait -PassThru -ErrorAction Stop".to_string()
+        "$proc = Start-Process -FilePath $inst -ArgumentList '/S' -Verb RunAs -Wait -PassThru -ErrorAction Stop".to_string()
     } else {
         "$proc = Start-Process -FilePath $inst -ArgumentList '/S' -Wait -PassThru -ErrorAction Stop".to_string()
     };
@@ -749,12 +786,16 @@ pub fn build_installed_updater_ps1(
         "$ErrorActionPreference = 'Stop'\r\n\
          $appPid = {app_pid}\r\n\
          $inst = {inst_q}\r\n\
+         $expectedSha256 = {hash_q}\r\n\
          $exe = {exe_q}\r\n\
          for ($i = 0; $i -lt 50; $i++) {{\r\n\
            if (-not (Get-Process -Id $appPid -ErrorAction SilentlyContinue)) {{ break }}\r\n\
            Start-Sleep -Milliseconds 300\r\n\
          }}\r\n\
          try {{\r\n\
+           if ([string]::IsNullOrWhiteSpace($expectedSha256) -or $expectedSha256.Length -ne 64) {{ throw 'Missing expected SHA-256' }}\r\n\
+           $actualHash = (Get-FileHash -LiteralPath $inst -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()\r\n\
+           if ($actualHash -ne $expectedSha256) {{ throw 'Staged installer SHA-256 mismatch' }}\r\n\
            {run_stmt}\r\n\
          }} catch {{}}\r\n\
          if (Test-Path -LiteralPath $exe) {{\r\n\
@@ -766,16 +807,19 @@ pub fn build_installed_updater_ps1(
 pub fn build_portable_updater_ps1(
     app_pid: u32,
     staged_zip: &Path,
+    expected_sha256: &str,
     target_dir: &Path,
     current_exe: &Path,
 ) -> String {
     let zip_q = sanitize_ps_single_quoted(&staged_zip.to_string_lossy());
     let dir_q = sanitize_ps_single_quoted(&target_dir.to_string_lossy());
     let exe_q = sanitize_ps_single_quoted(&current_exe.to_string_lossy());
+    let hash_q = sanitize_ps_single_quoted(&expected_sha256.trim().to_ascii_lowercase());
     format!(
         "$ErrorActionPreference = 'Stop'\r\n\
          $appPid = {app_pid}\r\n\
          $zip = {zip_q}\r\n\
+         $expectedSha256 = {hash_q}\r\n\
          $targetDir = {dir_q}\r\n\
          $exe = {exe_q}\r\n\
          $bak = \"$exe.bak\"\r\n\
@@ -786,6 +830,9 @@ pub fn build_portable_updater_ps1(
          }}\r\n\
          if (Test-Path -LiteralPath $unpack) {{ Remove-Item -LiteralPath $unpack -Recurse -Force -ErrorAction SilentlyContinue }}\r\n\
          try {{\r\n\
+           if ([string]::IsNullOrWhiteSpace($expectedSha256) -or $expectedSha256.Length -ne 64) {{ throw 'Missing expected SHA-256' }}\r\n\
+           $actualHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()\r\n\
+           if ($actualHash -ne $expectedSha256) {{ throw 'Staged zip SHA-256 mismatch' }}\r\n\
            Expand-Archive -LiteralPath $zip -DestinationPath $unpack -Force\r\n\
            $newExe = Get-ChildItem -LiteralPath $unpack -Filter 'Nimovay.exe' -Recurse | Select-Object -First 1\r\n\
            if (-not $newExe) {{ $newExe = Get-ChildItem -LiteralPath $unpack -Filter '*.exe' -Recurse | Select-Object -First 1 }}\r\n\
@@ -793,7 +840,7 @@ pub fn build_portable_updater_ps1(
            $srcRoot = $newExe.Directory.FullName\r\n\
            if (Test-Path -LiteralPath $bak) {{ Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }}\r\n\
            if (Test-Path -LiteralPath $exe) {{ Move-Item -LiteralPath $exe -Destination $bak -Force }}\r\n\
-           $preserve = @('settings.txt','todo.txt','notes.txt','dock_pins.txt','cc_layout.txt','desktop_widgets.txt','quick_actions.txt','water.txt','focus.txt','music_library.json','music_account.dat','nimovay.portable','updates')\r\n\
+           $preserve = @('settings.txt','todo.txt','notes.txt','dock_pins.txt','cc_layout.txt','desktop_widgets.txt','quick_actions.txt','water.txt','focus.txt','music_library.json','music_account.dat','google_tasks.txt','google_calendar.txt','calendar_store.json','calendar_events.txt','google_client_secret.dat','nimovay.portable','updates')\r\n\
            Get-ChildItem -LiteralPath $srcRoot -Force | ForEach-Object {{\r\n\
              if ($preserve -contains $_.Name) {{ return }}\r\n\
              $dest = Join-Path $targetDir $_.Name\r\n\
@@ -1023,6 +1070,7 @@ where
         st.total_bytes = total_bytes.max(downloaded);
         st.staged_version = Some(check.latest.clone());
         st.staged_path = Some(final_path.clone());
+        st.staged_sha256 = Some(check.asset_sha256.trim().to_ascii_lowercase());
         st.staged_asset_name = Some(safe_file_name);
         st.staged_install_mode = Some(mode);
         st.error = None;
@@ -1124,7 +1172,7 @@ pub fn create_pre_update_backup(
 }
 
 pub fn prepare_update_apply_script(data_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
-    let (staged_path, staged_ver, mode) = {
+    let (staged_path, staged_ver, mode, expected_sha256) = {
         let st = state_lock().lock().map_err(|_| "Lỗi khóa trạng thái updater".to_string())?;
         let p = st
             .staged_path
@@ -1135,9 +1183,24 @@ pub fn prepare_update_apply_script(data_dir: &Path) -> Result<(PathBuf, PathBuf)
             .staged_version
             .clone()
             .ok_or_else(|| "Thiếu thông tin phiên bản cập nhật".to_string())?;
+        let h = st
+            .staged_sha256
+            .clone()
+            .filter(|h| h.trim().len() == 64)
+            .ok_or_else(|| "Thiếu mã SHA-256 xác minh gói cập nhật".to_string())?;
         let m = st.staged_install_mode.unwrap_or_else(detect_install_mode);
-        (p, v, m)
+        (p, v, m, h)
     };
+
+    let expect_zip = staged_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    verify_downloaded_file(&staged_path, &expected_sha256, 0, expect_zip)?;
+    let verified_sha256 = compute_file_sha256_hex(&staged_path)?;
+    if verified_sha256 != expected_sha256 {
+        return Err("Phát hiện gói cập nhật bị thay đổi trước khi áp dụng".to_string());
+    }
 
     let current_ver = env!("CARGO_PKG_VERSION");
     let backup_dir = create_pre_update_backup(data_dir, current_ver, &staged_ver)?;
@@ -1152,13 +1215,24 @@ pub fn prepare_update_apply_script(data_dir: &Path) -> Result<(PathBuf, PathBuf)
     let script = match mode {
         InstallMode::Installed => {
             let needs_elev = !is_dir_writable(exe_dir);
-            build_installed_updater_ps1(std::process::id(), &staged_path, &exe_path, needs_elev)
+            build_installed_updater_ps1(
+                std::process::id(),
+                &staged_path,
+                &verified_sha256,
+                &exe_path,
+                needs_elev,
+            )
         }
-        InstallMode::Portable => {
-            build_portable_updater_ps1(std::process::id(), &staged_path, exe_dir, &exe_path)
-        }
+        InstallMode::Portable => build_portable_updater_ps1(
+            std::process::id(),
+            &staged_path,
+            &verified_sha256,
+            exe_dir,
+            &exe_path,
+        ),
     };
-    fs::write(&ps1_path, script.as_bytes()).map_err(|e| format!("Không thể ghi script cập nhật: {e}"))?;
+    crate::atomic_write_file(&ps1_path, script.as_bytes())
+        .map_err(|e| format!("Không thể ghi script cập nhật: {e}"))?;
 
     let pending = PendingUpdateMarker {
         from_version: current_ver.into(),
@@ -1170,14 +1244,15 @@ pub fn prepare_update_apply_script(data_dir: &Path) -> Result<(PathBuf, PathBuf)
     };
     let marker_path = updates_root_dir(data_dir).join("pending_update.json");
     if let Ok(raw) = serde_json::to_string_pretty(&pending) {
-        let _ = fs::write(&marker_path, raw);
+        let _ = crate::atomic_write_file(&marker_path, raw.as_bytes());
     }
 
     Ok((ps1_path, staged_path))
 }
 
 pub fn spawn_prepared_update_helper(ps1_path: &Path) -> Result<(), String> {
-    std::process::Command::new("powershell.exe")
+    let ps_exe = crate::system32_binary(r"WindowsPowerShell\v1.0\powershell.exe");
+    std::process::Command::new(ps_exe)
         .creation_flags(CREATE_NO_WINDOW)
         .args([
             "-NoProfile",
@@ -1353,17 +1428,40 @@ mod tests {
         let dir = Path::new(r"D:\Portable\Nimovay's App");
         let exe = Path::new(r"D:\Portable\Nimovay's App\Nimovay.exe");
         let zip = Path::new(r"C:\Temp\Nimovay_portable_1.3.2_x64.zip");
-        let ps_port = build_portable_updater_ps1(4242, zip, dir, exe);
+        let sha = "a".repeat(64);
+        let ps_port = build_portable_updater_ps1(4242, zip, &sha, dir, exe);
         assert!(!ps_port.to_lowercase().contains("explorer"));
         assert!(ps_port.contains("Nimovay''s App"));
         assert!(ps_port.contains("settings.txt"));
         assert!(ps_port.contains("desktop_widgets.txt"));
+        assert!(ps_port.contains("google_calendar.txt"));
+        assert!(ps_port.contains("Get-FileHash -LiteralPath $zip -Algorithm SHA256"));
+        assert!(ps_port.contains(&sha));
         assert!(ps_port.contains("$bak"));
 
-        let ps_inst = build_installed_updater_ps1(4242, Path::new(r"C:\Temp\setup.exe"), exe, false);
+        let ps_inst =
+            build_installed_updater_ps1(4242, Path::new(r"C:\Temp\setup.exe"), &sha, exe, false);
         assert!(!ps_inst.to_lowercase().contains("explorer"));
         assert!(ps_inst.contains("'/S'"));
+        assert!(ps_inst.contains("Get-FileHash -LiteralPath $inst -Algorithm SHA256"));
+        assert!(ps_inst.contains(&sha));
         assert!(ps_inst.contains("Wait"));
+    }
+
+    #[test]
+    fn update_redirect_validator_pins_https_and_allowed_hosts() {
+        assert!(is_allowed_update_redirect_url(
+            &reqwest::Url::parse("https://release-assets.githubusercontent.com/a/b.exe").unwrap()
+        ));
+        assert!(!is_allowed_update_redirect_url(
+            &reqwest::Url::parse("http://release-assets.githubusercontent.com/a/b.exe").unwrap()
+        ));
+        assert!(!is_allowed_update_redirect_url(
+            &reqwest::Url::parse("https://evil.example.com/a/b.exe").unwrap()
+        ));
+        assert!(!is_allowed_update_redirect_url(
+            &reqwest::Url::parse("https://127.0.0.1/b.exe").unwrap()
+        ));
     }
 
     #[test]

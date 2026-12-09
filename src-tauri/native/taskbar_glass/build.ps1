@@ -32,6 +32,6 @@ $lines = @(
     'exit /b %errorlevel%'
 )
 [System.IO.File]::WriteAllLines($batch, $lines, [System.Text.Encoding]::Default)
-& $env:ComSpec /d /c $batch
+& $batch
 if ($LASTEXITCODE -ne 0) { throw "Taskbar native build failed: $LASTEXITCODE" }
 if (-not (Test-Path -LiteralPath $outDll)) { throw "Expected DLL output missing: $outDll" }

@@ -232,6 +232,31 @@ button:active {
   opacity: 0 !important;
   visibility: hidden !important;
   pointer-events: none !important;
+  animation-play-state: paused !important;
+}
+
+.mn:not([data-s="pet"]) .l-pet *,
+.mn:not([data-s="both"]) .l-both *,
+.mn:not([data-s="idle"]) .l-idle *,
+.mn:not([data-s="capsule"]) .l-capsule *,
+.mn:not([data-s="mini-lyrics"]) .l-mini-lyrics *,
+.mn:not([data-s="music"]) .l-music *,
+.mn:not([data-s="lyrics"]) .l-lyrics *,
+.mn:not([data-s="today"]) .l-today *,
+.mn:not([data-s="weather"]) .l-weather *,
+.mn:not([data-s="widgets"]) .l-widgets *,
+.mn:not([data-s="pomo"]) .l-pomo *,
+.mn:not([data-s="water"]) .l-water *,
+.mn:not([data-s="shelf"]) .l-shelf *,
+.mn:not([data-s="todo"]) .l-todo *,
+.mn:not([data-s="prayer"]) .l-prayer *,
+.mn:not([data-s="ai"]) .l-ai *,
+.mn:not([data-s="settings"]) .l-settings *,
+.mn:not([data-s="bt"]) .l-bt *,
+.mn:not([data-s="charge"]) .l-charge *,
+.mn:not(.exp):not(:hover)[data-mood="idle"] :is(.mp-crown, .mp-ear, .mp-wing, .mp-axo, .mp-emote, .crown, .cat-ear, .bun-ear, .fox-ear, .drg-wing, .shb-ear, .emote),
+.mn:not(.exp):not(:hover)[data-mood="sleep"] :is(.mp-crown, .mp-ear, .mp-wing, .mp-axo, .mp-emote, .crown, .cat-ear, .bun-ear, .fox-ear, .drg-wing, .shb-ear, .emote) {
+  animation-play-state: paused !important;
 }
 
 .mn .ly.ly-leaving {

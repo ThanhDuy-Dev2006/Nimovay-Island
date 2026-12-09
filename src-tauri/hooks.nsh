@@ -3,8 +3,8 @@
 
 ; Before install: kill running instances
 !macro NSIS_HOOK_PREINSTALL
-  nsExec::Exec 'taskkill /F /IM ${MAINBINARYNAME}.exe'
-  nsExec::Exec 'taskkill /F /IM island.exe'
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM ${MAINBINARYNAME}.exe'
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM island.exe'
 !macroend
 
 ; After install: register startup entry

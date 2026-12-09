@@ -251,14 +251,15 @@ pub fn parse_ext_x_key(line: &str, base_url: &Url) -> Option<HlsKeyDirective> {
     if uri_raw.starts_with("skd://") {
         return Some(HlsKeyDirective::UnsupportedDrm("FairPlay".to_string()));
     }
-    let resolved = if uri_raw.starts_with("http://") || uri_raw.starts_with("https://") {
-        uri_raw
+    let resolved_url = if uri_raw.starts_with("http://") || uri_raw.starts_with("https://") {
+        Url::parse(&uri_raw).ok()?
     } else {
-        base_url
-            .join(&uri_raw)
-            .map(|u| u.to_string())
-            .unwrap_or(uri_raw)
+        base_url.join(&uri_raw).ok()?
     };
+    if !crate::motly::api::is_public_https_url(&resolved_url) {
+        return None;
+    }
+    let resolved = resolved_url.to_string();
     let iv = parse_attr(attrs, "IV").and_then(|s| parse_hex_iv(&s));
     Some(HlsKeyDirective::Aes128 { uri: resolved, iv })
 }

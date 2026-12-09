@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{SIZE, S_FALSE, S_OK};
+use windows::Win32::Foundation::{GlobalFree, HGLOBAL, SIZE, S_FALSE, S_OK};
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
@@ -308,18 +308,26 @@ struct IconCacheEntry {
 struct IconLruCache {
     map: HashMap<String, IconCacheEntry>,
     total_bytes: usize,
+    total_key_bytes: usize,
     seq: u64,
     max_bytes: usize,
+    max_key_bytes: usize,
     max_entries: usize,
 }
+
+const ICON_CACHE_MAX_KEY_LEN: usize = 4096;
+const ICON_CACHE_MAX_KEY_BYTES: usize = 512 * 1024;
+const MAX_CLIP_DIB_READ_BYTES: u64 = 48 * 1024 * 1024;
 
 impl IconLruCache {
     fn new(max_bytes: usize, max_entries: usize) -> Self {
         Self {
             map: HashMap::new(),
             total_bytes: 0,
+            total_key_bytes: 0,
             seq: 0,
             max_bytes,
+            max_key_bytes: ICON_CACHE_MAX_KEY_BYTES,
             max_entries,
         }
     }
@@ -333,15 +341,21 @@ impl IconLruCache {
     }
 
     fn insert(&mut self, key: String, value: String) {
+        if key.len() > ICON_CACHE_MAX_KEY_LEN {
+            return;
+        }
         if let Some(old) = self.map.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            self.total_key_bytes = self.total_key_bytes.saturating_sub(key.len());
         }
         let bytes = value.len();
-        if bytes > self.max_bytes {
+        let key_bytes = key.len();
+        if bytes > self.max_bytes || key_bytes > self.max_key_bytes {
             return;
         }
         self.seq = self.seq.wrapping_add(1);
         self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.total_key_bytes = self.total_key_bytes.saturating_add(key_bytes);
         self.map.insert(
             key,
             IconCacheEntry {
@@ -350,7 +364,10 @@ impl IconLruCache {
                 bytes,
             },
         );
-        while self.total_bytes > self.max_bytes || self.map.len() > self.max_entries {
+        while self.total_bytes > self.max_bytes
+            || self.total_key_bytes > self.max_key_bytes
+            || self.map.len() > self.max_entries
+        {
             let Some(victim_key) = self
                 .map
                 .iter()
@@ -361,6 +378,7 @@ impl IconLruCache {
             };
             if let Some(removed) = self.map.remove(&victim_key) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                self.total_key_bytes = self.total_key_bytes.saturating_sub(victim_key.len());
             }
         }
     }
@@ -407,9 +425,32 @@ fn fit_bgra(w: u32, h: u32, bgra: Vec<u8>, px: u32) -> (u32, u32, Vec<u8>) {
     (ow, oh, out)
 }
 
+fn read_dib_bounded(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CLIP_DIB_READ_BYTES {
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
+pub(crate) fn is_unc_or_device_path(raw: &str) -> bool {
+    let t = raw.trim();
+    let lower = t.to_ascii_lowercase();
+    t.starts_with(r"\\")
+        || t.starts_with("//")
+        || lower.starts_with(r"\\?\unc\")
+        || lower.starts_with(r"\\.\")
+        || lower.starts_with("unc\\")
+        || lower.starts_with("file:////")
+}
+
 pub fn get_shell_icon_data_url(path: &str, px: i32, thumb: bool) -> Option<String> {
     let clean = path.split('?').next().unwrap_or(path).trim();
-    if clean.is_empty() {
+    if clean.is_empty()
+        || clean.len() > ICON_CACHE_MAX_KEY_LEN
+        || clean.chars().any(|c| c.is_control())
+        || is_unc_or_device_path(clean)
+    {
         return None;
     }
     let key = format!("{}|{}|{}", clean.to_lowercase(), px, thumb);
@@ -424,7 +465,7 @@ pub fn get_shell_icon_data_url(path: &str, px: i32, thumb: bool) -> Option<Strin
         let _com = ComInitGuard::enter_mta();
         let factory: IShellItemImageFactory =
             SHCreateItemFromParsingName(&HSTRING::from(clean), None).ok()?;
-        let req = (px * 2).clamp(48, 256);
+        let req = px.saturating_mul(2).clamp(48, 256);
         let flags = if thumb {
             SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK
         } else {
@@ -445,6 +486,14 @@ pub fn get_shell_icon_data_url(path: &str, px: i32, thumb: bool) -> Option<Strin
             return None;
         }
         let (w, h) = (bm.bmWidth as u32, bm.bmHeight as u32);
+        if w == 0 || h == 0 || w > 2048 || h > 2048 {
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            return None;
+        }
+        let Some(buf_len) = (w as usize).checked_mul(h as usize).and_then(|pxs| pxs.checked_mul(4)) else {
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            return None;
+        };
         let mut info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -457,8 +506,12 @@ pub fn get_shell_icon_data_url(path: &str, px: i32, thumb: bool) -> Option<Strin
             },
             ..Default::default()
         };
-        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let mut buf = vec![0u8; buf_len];
         let dc = GetDC(None);
+        if dc.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            return None;
+        }
         let lines = GetDIBits(
             dc,
             hbmp,
@@ -625,10 +678,11 @@ fn search_roots() -> Vec<PathBuf> {
 }
 
 fn skip_dir_name(name: &str) -> bool {
-    name.starts_with('.')
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with('.')
         || matches!(
-            name,
-            "node_modules" | "target" | "AppData" | "$RECYCLE.BIN" | "System Volume Information"
+            lower.as_str(),
+            "node_modules" | "target" | "appdata" | "$recycle.bin" | "system volume information"
         )
 }
 
@@ -715,29 +769,85 @@ pub fn search_local_files(query: &str, filter: Option<String>, limit: usize) -> 
     )
 }
 
-pub(crate) unsafe fn resolve_shortcut_target(path: &str) -> Option<String> {
+pub(crate) unsafe fn resolve_shortcut_target_and_args(path: &str) -> Option<(String, String)> {
     if !path.to_ascii_lowercase().ends_with(".lnk") {
-        return Some(path.to_string());
+        return Some((path.to_string(), String::new()));
     }
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         let file: IPersistFile = windows::core::Interface::cast(&link).ok()?;
         file.Load(&HSTRING::from(path), STGM_READ).ok()?;
+
+        let mut arg_buf = [0u16; 1024];
+        let args = if link.GetArguments(&mut arg_buf).is_ok() {
+            let n = arg_buf.iter().position(|c| *c == 0).unwrap_or(arg_buf.len());
+            String::from_utf16_lossy(&arg_buf[..n])
+        } else {
+            String::new()
+        };
+
         let mut buf = [0u16; 520];
         if link.GetPath(&mut buf, std::ptr::null_mut(), 0).is_ok() {
             let n = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
             let target = String::from_utf16_lossy(&buf[..n]);
             if !target.is_empty() {
-                return Some(target);
+                return Some((target, args));
             }
         }
         let pidl = link.GetIDList().ok()?;
+        struct PidlGuard(*mut windows::Win32::UI::Shell::Common::ITEMIDLIST);
+        impl Drop for PidlGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { CoTaskMemFree(Some(self.0 as *const _)) };
+                }
+            }
+        }
+        let _pidl_guard = PidlGuard(pidl);
         let name = SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING).ok()?;
         let parsed = name.to_string().ok();
         CoTaskMemFree(Some(name.0 as *const _));
-        CoTaskMemFree(Some(pidl as *const _));
-        parsed
+        parsed.map(|t| (t, args))
     }
+}
+
+pub(crate) unsafe fn resolve_shortcut_target(path: &str) -> Option<String> {
+    unsafe { resolve_shortcut_target_and_args(path).map(|(target, _)| target) }
+}
+
+pub(crate) fn has_suspicious_shortcut_args(args: &str) -> bool {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("javascript:")
+        || lower.contains("file://")
+        || lower.contains(r"\\")
+        || lower.contains("//")
+    {
+        return true;
+    }
+    const DANGEROUS_TOKENS: &[&str] = &[
+        "-enc",
+        "-encodedcommand",
+        "-executionpolicy",
+        "bypass",
+        "cmd /c",
+        "cmd.exe",
+        "powershell",
+        "pwsh",
+        "mshta",
+        "rundll32",
+        "regsvr32",
+        "wscript",
+        "cscript",
+        "certutil",
+        "bitsadmin",
+    ];
+    DANGEROUS_TOKENS.iter().any(|tok| lower.contains(tok))
 }
 
 pub fn get_recent_files(limit: usize) -> Vec<FileHit> {
@@ -996,7 +1106,7 @@ pub fn init_clip_store(data_dir: PathBuf) {
                         continue;
                     }
                     let dib_path = clip_pinned_path(&data_dir, id);
-                    let Ok(dib) = std::fs::read(&dib_path) else {
+                    let Some(dib) = read_dib_bounded(&dib_path) else {
                         dirty_pins = true;
                         continue;
                     };
@@ -1330,9 +1440,8 @@ pub fn list_clipboard_images() -> Vec<ClipboardImageItem> {
             } else {
                 clip_pinned_path(d, id)
             };
-            let dib_opt = std::fs::read(&primary)
-                .ok()
-                .or_else(|| std::fs::read(&fallback).ok());
+            let dib_opt = read_dib_bounded(&primary)
+                .or_else(|| read_dib_bounded(&fallback));
             if let Some(dib) = dib_opt {
                 let decoded = decode_dib_to_thumb_data_url(&dib);
                 drop(dib);
@@ -1393,9 +1502,7 @@ fn load_clip_dib_for_copy(id: u64) -> Result<Vec<u8>, String> {
         } else {
             clip_pinned_path(d, id)
         };
-        std::fs::read(&primary)
-            .ok()
-            .or_else(|| std::fs::read(&fallback).ok())
+        read_dib_bounded(&primary).or_else(|| read_dib_bounded(&fallback))
     } else {
         None
     };
@@ -1426,6 +1533,17 @@ pub fn copy_clipboard_image(id_str: &str) -> Result<(), String> {
                 let ok = (|| {
                     let _ = EmptyClipboard();
                     let h = GlobalAlloc(GMEM_MOVEABLE, dib.len()).ok()?;
+                    struct GlobalMemGuard(Option<HGLOBAL>);
+                    impl Drop for GlobalMemGuard {
+                        fn drop(&mut self) {
+                            if let Some(handle) = self.0.take() {
+                                unsafe {
+                                    let _ = GlobalFree(Some(handle));
+                                }
+                            }
+                        }
+                    }
+                    let mut guard = GlobalMemGuard(Some(h));
                     let p = GlobalLock(h) as *mut u8;
                     if p.is_null() {
                         return None;
@@ -1433,6 +1551,7 @@ pub fn copy_clipboard_image(id_str: &str) -> Result<(), String> {
                     std::ptr::copy_nonoverlapping(dib.as_ptr(), p, dib.len());
                     let _ = GlobalUnlock(h);
                     SetClipboardData(CF_DIB_ID, Some(windows::Win32::Foundation::HANDLE(h.0))).ok()?;
+                    guard.0 = None;
                     Some(())
                 })()
                 .is_some();
@@ -1598,11 +1717,151 @@ pub fn clear_clipboard_images(include_pinned: bool) -> usize {
 // ============================================================
 // 6. LAUNCH & SHELL PROPERTIES
 // ============================================================
-pub fn launch_shell_target(path: &str) -> Result<(), String> {
-    let clean = path.split('?').next().unwrap_or(path).trim().to_string();
+fn has_blocked_script_extension(path_lower: &str) -> bool {
+    const BLOCKED_SCRIPT_EXTS: &[&str] = &[
+        ".bat", ".cmd", ".ps1", ".psm1", ".psd1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh",
+        ".hta", ".scr", ".pif", ".com", ".reg", ".msc", ".inf", ".cpl", ".msi", ".msp",
+    ];
+    BLOCKED_SCRIPT_EXTS.iter().any(|ext| path_lower.ends_with(ext))
+}
+
+fn validate_url_shortcut_file(canon: &Path) -> Result<(), String> {
+    let Some(snippets_dir) = crate::app_file_path("shelf.txt")
+        .parent()
+        .map(|d| d.join("snippets"))
+    else {
+        return Err("Không cho phép mở tệp .url ngoài khay snippet của Nimovay".into());
+    };
+    let Ok(canon_snippets) = std::fs::canonicalize(&snippets_dir) else {
+        return Err("Không cho phép mở tệp .url ngoài khay snippet của Nimovay".into());
+    };
+    if !canon.starts_with(&canon_snippets) {
+        return Err("Chỉ cho phép mở tệp .url do Nimovay tạo trong thư mục snippets".into());
+    }
+    let meta = std::fs::metadata(canon).map_err(|e| e.to_string())?;
+    if meta.len() > 16 * 1024 {
+        return Err("Tệp .url vượt quá kích thước cho phép".into());
+    }
+    let raw = std::fs::read_to_string(canon)
+        .map_err(|_| "Tệp .url không hợp lệ".to_string())?;
+    let mut url_count = 0usize;
+    for line in raw.lines() {
+        let t = line.trim();
+        let tl = t.to_ascii_lowercase();
+        if let Some(val) = t.strip_prefix("URL=").or_else(|| t.strip_prefix("url=")) {
+            crate::sanitize_shelf_url(val)?;
+            url_count += 1;
+        } else if tl.starts_with("iconfile=")
+            || tl.starts_with("workingdirectory=")
+            || tl.starts_with("showcommand=")
+        {
+            return Err("Tệp .url chứa thuộc tính thực thi không được phép".into());
+        }
+    }
+    if url_count != 1 {
+        return Err("Tệp .url không chứa liên kết hợp lệ".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_shell_target(path: &str) -> Result<String, String> {
+    let raw_head = path.split('?').next().unwrap_or(path);
+    let clean = raw_head.trim();
     if clean.is_empty() {
         return Err("Đường dẫn trống".into());
     }
+    if clean.len() > 2048 || clean.chars().any(|c| c.is_control()) {
+        return Err("Đường dẫn chứa ký tự không hợp lệ".into());
+    }
+    if is_unc_or_device_path(clean) || clean.starts_with('-') || clean.starts_with('/') {
+        return Err("Không cho phép đường dẫn mạng UNC hoặc đường dẫn thiết bị".into());
+    }
+
+    let lower = clean.to_ascii_lowercase();
+    const SAFE_SHELL_FOLDERS: &[&str] = &[
+        "shell:Downloads",
+        "shell:MyComputerFolder",
+        "shell:Desktop",
+        "shell:Personal",
+        "shell:My Pictures",
+        "shell:My Music",
+        "shell:RecycleBinFolder",
+    ];
+    if SAFE_SHELL_FOLDERS.iter().any(|s| s.eq_ignore_ascii_case(clean)) {
+        return Ok(clean.to_string());
+    }
+    if lower.starts_with("shell:appsfolder\\") {
+        let app_id = &clean["shell:appsfolder\\".len()..];
+        if app_id.is_empty()
+            || app_id.contains("..")
+            || app_id.contains(['/', '\\', '"', '\'', '&', '|', ';', '<', '>'])
+        {
+            return Err("Mã ứng dụng AppsFolder không hợp lệ".into());
+        }
+        return Ok(clean.to_string());
+    }
+    if lower.starts_with("ms-settings:") {
+        if crate::island_system::is_allowed_ms_settings_uri(clean) {
+            return Ok(clean.to_string());
+        }
+        return Err("Trang cài đặt hệ thống không nằm trong danh sách cho phép".into());
+    }
+    if lower.starts_with("shell:") {
+        return Err("Thư mục Shell không nằm trong danh sách cho phép".into());
+    }
+
+    // Reject arbitrary URI schemes (keep C:\... drive letters valid)
+    if let Some(colon_idx) = clean.find(':') {
+        let is_drive_letter = colon_idx == 1
+            && clean.as_bytes()[0].is_ascii_alphabetic()
+            && clean
+                .get(2..3)
+                .is_some_and(|ch| ch == "\\" || ch == "/");
+        if !is_drive_letter {
+            return Err("Không cho phép giao thức URI ngoài danh sách tin cậy".into());
+        }
+    }
+
+    let p = Path::new(clean);
+    let canon = std::fs::canonicalize(p)
+        .map_err(|_| "Không tìm thấy tệp hoặc thư mục hợp lệ trên ổ đĩa cục bộ".to_string())?;
+    let canon_str = canon.to_string_lossy().to_string();
+    let canon_clean = canon_str.strip_prefix(r"\\?\").unwrap_or(&canon_str).to_string();
+    if is_unc_or_device_path(&canon_clean) {
+        return Err("Không cho phép đường dẫn UNC".into());
+    }
+
+    if canon.is_file() {
+        let c_lower = canon_clean.to_ascii_lowercase();
+        if has_blocked_script_extension(&c_lower) || crate::is_blocked_lolbin_exe(&canon) {
+            return Err("Không cho phép thực thi tệp kịch bản hoặc công cụ hệ thống nguy hiểm".into());
+        }
+        if c_lower.ends_with(".url") {
+            validate_url_shortcut_file(&canon)?;
+        }
+        if c_lower.ends_with(".lnk") {
+            let (target, args) = unsafe {
+                let _com = ComInitGuard::enter_mta();
+                resolve_shortcut_target_and_args(&canon_clean)
+            }
+            .ok_or_else(|| "Không thể xác minh mục tiêu của lối tắt .lnk".to_string())?;
+            let t_trim = target.trim();
+            let t_lower = t_trim.to_ascii_lowercase();
+            if is_unc_or_device_path(t_trim)
+                || has_blocked_script_extension(&t_lower)
+                || crate::is_blocked_lolbin_exe(Path::new(t_trim))
+                || has_suspicious_shortcut_args(&args)
+            {
+                return Err("Lối tắt trỏ tới mục tiêu hoặc tham số không được phép".into());
+            }
+        }
+    }
+
+    Ok(canon_clean)
+}
+
+pub fn launch_shell_target(path: &str) -> Result<(), String> {
+    let clean = validate_shell_target(path)?;
     let _ = std::thread::Builder::new()
         .name("island-open".into())
         .spawn(move || unsafe {
@@ -1621,8 +1880,18 @@ pub fn launch_shell_target(path: &str) -> Result<(), String> {
 
 pub fn open_item_properties(path: &str) -> Result<(), String> {
     let clean = path.split('?').next().unwrap_or(path).trim().to_string();
-    if clean.is_empty() {
-        return Err("Đường dẫn trống".into());
+    if clean.is_empty()
+        || clean.chars().any(|c| c.is_control())
+        || is_unc_or_device_path(&clean)
+    {
+        return Err("Đường dẫn trống hoặc không hợp lệ".into());
+    }
+    let canon = std::fs::canonicalize(Path::new(&clean))
+        .map_err(|_| "Chỉ hỗ trợ xem thuộc tính tệp/thư mục cục bộ".to_string())?;
+    let canon_str = canon.to_string_lossy().to_string();
+    let safe_path = canon_str.strip_prefix(r"\\?\").unwrap_or(&canon_str).to_string();
+    if is_unc_or_device_path(&safe_path) {
+        return Err("Không cho phép đường dẫn UNC".into());
     }
     let _ = std::thread::Builder::new()
         .name("island-props".into())
@@ -1632,7 +1901,7 @@ pub fn open_item_properties(path: &str) -> Result<(), String> {
                 COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
             )
             .is_ok();
-            let file = HSTRING::from(clean.as_str());
+            let file = HSTRING::from(safe_path.as_str());
             let mut info = SHELLEXECUTEINFOW {
                 cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
                 fMask: SEE_MASK_INVOKEIDLIST,
@@ -2077,5 +2346,50 @@ mod tests {
 
         reset_clip_globals();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shell_target_validator_blocks_unc_uris_scripts_and_lolbins() {
+        assert!(validate_shell_target(r"\\evil-server\share\payload.exe").is_err());
+        assert!(validate_shell_target(r"\\?\UNC\evil\share\x").is_err());
+        assert!(validate_shell_target("search-ms:displayname=Foo").is_err());
+        assert!(validate_shell_target("file:///C:/Windows/System32/cmd.exe").is_err());
+        assert!(validate_shell_target("ms-settings:windowsupdate").is_err());
+        assert!(validate_shell_target("https://evil.example.com").is_err());
+        assert!(validate_shell_target("cmd.exe").is_err());
+        assert!(validate_shell_target(r"C:\Windows\System32\cmd.exe").is_err());
+        assert!(validate_shell_target(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe").is_err());
+        assert!(validate_shell_target("shell:Downloads").is_ok());
+        assert!(validate_shell_target("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App").is_ok());
+        assert!(validate_shell_target("ms-settings:display").is_ok());
+    }
+
+    #[test]
+    fn icon_cache_ignores_oversized_keys_and_skip_dir_is_case_insensitive() {
+        let mut cache = IconLruCache::new(1024, 8);
+        cache.insert("k".repeat(5000), "".into());
+        assert!(cache.map.is_empty());
+        assert!(skip_dir_name("$Recycle.Bin"));
+        assert!(skip_dir_name("APPDATA"));
+    }
+
+    #[test]
+    fn shell_target_validator_blocks_url_files_and_unresolvable_lnk_and_bad_args() {
+        let tmp_dir = std::env::temp_dir().join(format!("nimovay_lnk_url_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let bogus_lnk = tmp_dir.join("broken.lnk");
+        std::fs::write(&bogus_lnk, b"not-a-valid-lnk").unwrap();
+        assert!(validate_shell_target(&bogus_lnk.to_string_lossy()).is_err());
+
+        let outside_url = tmp_dir.join("evil.url");
+        std::fs::write(&outside_url, "[InternetShortcut]\r\nURL=https://example.com\r\n").unwrap();
+        assert!(validate_shell_target(&outside_url.to_string_lossy()).is_err());
+
+        assert!(has_suspicious_shortcut_args("-NoProfile -EncodedCommand ZQBjAGgAbwA="));
+        assert!(has_suspicious_shortcut_args("https://evil.test/payload.ps1"));
+        assert!(has_suspicious_shortcut_args(r"\\evil\share\run.dll"));
+        assert!(!has_suspicious_shortcut_args("--profile-directory=Default"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

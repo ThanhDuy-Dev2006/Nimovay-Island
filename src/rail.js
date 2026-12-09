@@ -22,6 +22,15 @@ function railIcon(name, cls = "rl-svg") {
   return `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
 }
 
+function safeAssign(target, src) {
+  if (!target || typeof target !== "object" || !src || typeof src !== "object") return target;
+  for (const k of Object.keys(src)) {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    target[k] = src[k];
+  }
+  return target;
+}
+
 let railSettings = {
   colorMode: "dark",
   accentColor: "auto",
@@ -440,7 +449,7 @@ listen("island-hw", (e) => {
 
 listen("island-settings", (e) => {
   if (e?.payload?.settings) {
-    Object.assign(railSettings, e.payload.settings);
+    safeAssign(railSettings, e.payload.settings);
     applyThemeAndPrefs();
   }
 }).catch(() => {});
@@ -450,7 +459,7 @@ listen("island-file-changed", async (e) => {
   try {
     const raw = await invoke("load_data_file", { filename: "settings.txt" });
     if (raw) {
-      Object.assign(railSettings, JSON.parse(raw));
+      safeAssign(railSettings, JSON.parse(raw));
       applyThemeAndPrefs();
     }
   } catch (_) {}
@@ -463,7 +472,7 @@ window.addEventListener("resize", scheduleSyncRects);
 (async () => {
   try {
     const raw = await invoke("load_data_file", { filename: "settings.txt" });
-    if (raw) Object.assign(railSettings, JSON.parse(raw));
+    if (raw) safeAssign(railSettings, JSON.parse(raw));
   } catch (_) {}
   applyThemeAndPrefs();
   updateClock();

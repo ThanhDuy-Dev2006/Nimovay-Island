@@ -202,11 +202,13 @@ pub(crate) async fn try_stream_oauth_endpoint(
                 else {
                     continue;
                 };
-                let target_url = Url::parse(&url)
-                    .ok()
-                    .and_then(|base| base.join(loc).ok())
-                    .map(|u| u.to_string())
-                    .unwrap_or_else(|| loc.to_string());
+                let Ok(parsed_target) = Url::parse(&url).and_then(|base| base.join(loc)) else {
+                    continue;
+                };
+                if crate::motly::api::verify_public_https_dns(&parsed_target).is_err() {
+                    continue;
+                }
+                let target_url = parsed_target.to_string();
                 if is_preview_url(&target_url) {
                     break;
                 }

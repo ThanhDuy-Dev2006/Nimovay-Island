@@ -212,8 +212,8 @@ const DEFAULTS = {
 let S = { ...DEFAULTS };
 let waterToday = { intakeMl: 0, goalMl: 2000 };
 let weatherInfo = { city: "", fullAddress: "", locSource: "", lat: null, lon: null, tempC: null, updatedAt: 0 };
-let googleTasksStatus = { connected: false, email: "", last_sync: "", has_default_creds: false, client_id: "" };
-let googleCalendarStatus = { connected: false, email: "", sync_status: "idle", last_sync: "", last_error: "", calendars: [], selected_calendar_ids: [], writable_calendar_id: "", conflicts: 0, has_default_creds: false };
+let googleTasksStatus = { connected: false, email: "", last_sync: "", has_default_creds: false, has_custom_secret: false, client_id: "" };
+let googleCalendarStatus = { connected: false, email: "", sync_status: "idle", last_sync: "", last_error: "", calendars: [], selected_calendar_ids: [], writable_calendar_id: "", conflicts: 0, has_default_creds: false, has_custom_secret: false };
 let calendarStoreState = { calendars: [], events: [], sync_status: "idle", last_sync: "", last_error: "", pending_count: 0 };
 let isGoogleAuthBusy = false;
 let isGoogleCalAuthBusy = false;
@@ -325,6 +325,50 @@ const UX_SVG = {
 function uxSvg(name, size = 14) {
   const path = UX_SVG[name] || UX_SVG.dot;
   return `<span class="ux-ico" aria-hidden="true"><svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">${path}</svg></span>`;
+}
+
+function escapeHtml(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function safeAssign(target, src) {
+  if (!target || typeof target !== "object" || !src || typeof src !== "object") return target;
+  for (const k of Object.keys(src)) {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    target[k] = src[k];
+  }
+  return target;
+}
+
+function sanitizeImageDataUrl(val, maxLen = 2 * 1024 * 1024) {
+  const s = typeof val === "string" ? val.trim() : "";
+  if (!s || s.length > maxLen) return "";
+  return /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(s) ? s : "";
+}
+
+function isSafeExternalHttpUrl(url) {
+  if (typeof url !== "string") return false;
+  try {
+    const u = new URL(url.trim());
+    return u.protocol === "https:" || u.protocol === "http:";
+  } catch (_) {
+    return false;
+  }
+}
+
+function scrubSettingsForBroadcast(src) {
+  const copy = safeAssign({}, src || {});
+  delete copy.googleClientSecret;
+  delete copy.geminiApiKey;
+  delete copy.aiApiKey;
+  delete copy.aiKey;
+  delete copy.aiEndpoint;
+  return copy;
 }
 
 function el(tag, cls, html) {
@@ -772,7 +816,7 @@ function applySettingsWindowTheme() {
 
 function commit(key) {
   applySettingsWindowTheme();
-  emit("island-settings", { settings: S, changed: key || "" }).catch(() => {});
+  emit("island-settings", { settings: scrubSettingsForBroadcast(S), changed: key || "" }).catch(() => {});
   if (key === "enableWidgets") {
     clearTimeout(saveTimer);
     saveTimer = null;
@@ -1028,7 +1072,8 @@ function selectRow(key, title, desc, options, opts = {}) {
   const sel = el("select", "num-sel");
   if (opts.disabled) sel.disabled = true;
   options.forEach(([v, l]) => {
-    const o = el("option", "", l);
+    const o = el("option", "");
+    o.textContent = String(l ?? "");
     o.value = String(v);
     if (String(S[key]) === String(v)) o.selected = true;
     sel.appendChild(o);
@@ -1661,11 +1706,12 @@ function buildGpsStatusBox() {
     ? `${Number(weatherInfo.lat).toFixed(4)}, ${Number(weatherInfo.lon).toFixed(4)}`
     : "";
 
+  const rawAddr = String(weatherInfo.fullAddress || weatherInfo.city || "");
   const addrLabel = isAuto
-    ? (hasLoc ? `${uxSvg("pin", 13)} ${weatherInfo.fullAddress || weatherInfo.city}` : `${uxSvg("pin", 13)} Đang bật Vị trí tự động theo thiết bị`)
-    : `${uxSvg("pin", 13)} Khu vực cố định: ${S.weatherCity}`;
+    ? (hasLoc ? `${uxSvg("pin", 13)} ${escapeHtml(rawAddr)}` : `${uxSvg("pin", 13)} Đang bật Vị trí tự động theo thiết bị`)
+    : `${uxSvg("pin", 13)} Khu vực cố định: ${escapeHtml(S.weatherCity)}`;
   const metaParts = [];
-  if (isAuto && weatherInfo.locSource) metaParts.push(weatherInfo.locSource);
+  if (isAuto && weatherInfo.locSource) metaParts.push(String(weatherInfo.locSource));
   if (coordTxt) metaParts.push(`Tọa độ ${coordTxt}`);
   if (Number.isFinite(weatherInfo.tempC)) {
     const tVal = S.weatherUnit === "F" ? Math.round((weatherInfo.tempC * 9) / 5 + 32) : Math.round(weatherInfo.tempC);
@@ -1675,7 +1721,9 @@ function buildGpsStatusBox() {
   const top = el("div", "gps-status-top");
   const textCol = el("div", "");
   textCol.appendChild(el("div", "gps-addr-main", addrLabel));
-  textCol.appendChild(el("div", "gps-addr-meta", metaParts.join(" · ") || "Ưu tiên Dịch vụ vị trí Windows; nếu tắt sẽ ước lượng gần đúng theo địa chỉ mạng IP hoặc dùng thành phố bạn tự chọn."));
+  const metaNode = el("div", "gps-addr-meta");
+  metaNode.textContent = metaParts.join(" · ") || "Ưu tiên Dịch vụ vị trí Windows; nếu tắt sẽ ước lượng gần đúng theo địa chỉ mạng IP hoặc dùng thành phố bạn tự chọn.";
+  textCol.appendChild(metaNode);
   top.appendChild(textCol);
 
   const actRow = el("div", "gps-actions-row");
@@ -2057,7 +2105,7 @@ const RENDER = {
           toast(`Lỗi: ${res.reason}`, "err");
           return;
         }
-        Object.assign(S, res.patch);
+        safeAssign(S, res.patch);
         commit("themePreset");
         renderPage();
         const ign = res.ignored.length ? ` (bỏ qua khóa lạ: ${res.ignored.slice(0, 4).join(", ")})` : "";
@@ -2209,7 +2257,7 @@ const RENDER = {
         }
         clearTimeout(saveTimer);
         await writeSettingsToDisk();
-        emit("island-settings", { settings: S, changed: "monitorMode" }).catch(() => {});
+        emit("island-settings", { settings: scrubSettingsForBroadcast(S), changed: "monitorMode" }).catch(() => {});
         cachedMonitorsAt = 0;
         return true;
       } catch (err) {
@@ -3043,12 +3091,14 @@ const RENDER = {
         mons.forEach((m) => {
           const mid = m.id || "";
           if (!mid) return;
-          const opt = el("option", "", `${m.name || mid} (${m.width}×${m.height})${m.primary ? " · Chính" : ""}`);
+          const opt = el("option", "");
+          opt.textContent = `${m.name || mid} (${m.width}×${m.height})${m.primary ? " · Chính" : ""}`;
           opt.value = mid;
           sel.appendChild(opt);
         });
         if (cur !== "primary" && !mons.some((m) => m.id === cur)) {
-          const fallbackOpt = el("option", "", cur);
+          const fallbackOpt = el("option", "");
+          fallbackOpt.textContent = cur;
           fallbackOpt.value = cur;
           sel.appendChild(fallbackOpt);
         }
@@ -3371,7 +3421,7 @@ const RENDER = {
         const button = el("button", "desktop-theme-option"); button.type = "button";
         button.setAttribute("aria-pressed", String(pk.id === settingsPackId));
         const image = document.createElement("img"); image.alt = ""; image.loading = "lazy";
-        image.src = pk.collectionId ? `assets/widget-collections/${pk.collectionId}.webp` : pk.preview_data_url || `themes/${pk.id}/preview.jpg`;
+        image.src = pk.collectionId ? `assets/widget-collections/${pk.collectionId}.webp` : sanitizeImageDataUrl(pk.preview_data_url) || `themes/${pk.id}/preview.jpg`;
         const title = el("span", "desktop-theme-title"); title.textContent = pk.title;
         const note = el("span", "desktop-theme-caption"); note.textContent = pk.collectionId ? `${pk.widget_count} widget · Giữ nguyên hình nền` : ({rung_xanh:"6 widget · Giờ, mây & sóng nhạc",goku:"6 widget · Giờ, nhạc & trích dẫn",robot:"4 widget · Thứ & ngày lớn",pastel_bloom:"7 widget · Đồng hồ & nhạc"})[pk.id] || `${pk.widget_count || ""} widget`;
         button.append(image, title, note);
@@ -3628,7 +3678,7 @@ const RENDER = {
             const enabled = { ...S, enableWidgets: true };
             await invoke("save_data_file", { filename: "settings.txt", content: JSON.stringify(enabled, null, 2) });
             S.enableWidgets = true;
-            await emit("island-settings", { settings: S, changed: "enableWidgets" });
+            await emit("island-settings", { settings: scrubSettingsForBroadcast(S), changed: "enableWidgets" });
           }
           await invoke("sync_widget_windows");
           renderSettingsThemeUi();
@@ -4235,7 +4285,9 @@ const RENDER = {
               const btnConsole = el("button", "btn primary", "Mở Google Cloud Console để bật Calendar API");
               btnConsole.type = "button";
               btnConsole.addEventListener("click", () => {
-                invoke("open_path_in_explorer", { path: safeConsoleUrl }).catch((e) => toast(String(e), "err"));
+                if (isSafeExternalHttpUrl(safeConsoleUrl)) {
+                  invoke("open_path_in_explorer", { path: safeConsoleUrl }).catch((e) => toast(String(e), "err"));
+                }
               });
               errActions.appendChild(btnConsole);
             }
@@ -4473,14 +4525,21 @@ const RENDER = {
     // Sub-tab: tasks (Công việc & Google Tasks)
     const gSyncRow = el("div", "row connection-row");
     const gStatusTitle = googleTasksStatus.connected
-      ? `<span class="status-dot on" aria-hidden="true"></span>Đã liên kết${googleTasksStatus.email ? `: ${googleTasksStatus.email}` : ""}`
+      ? `<span class="status-dot on" aria-hidden="true"></span>Đã liên kết${googleTasksStatus.email ? `: ${escapeHtml(googleTasksStatus.email)}` : ""}`
       : '<span class="status-dot" aria-hidden="true"></span>Chưa liên kết tài khoản Google';
     const gStatusDesc = googleTasksStatus.connected
-      ? `Tự động đồng bộ 2 chiều với Google Tasks trên điện thoại${googleTasksStatus.last_sync ? ` · Đồng bộ lúc ${googleTasksStatus.last_sync}` : ""}`
+      ? `Tự động đồng bộ 2 chiều với Google Tasks trên điện thoại${googleTasksStatus.last_sync ? ` · Đồng bộ lúc ${escapeHtml(googleTasksStatus.last_sync)}` : ""}`
       : (googleTasksStatus.has_default_creds
         ? "Bấm Đăng nhập, chọn tài khoản Google và cho phép quyền Google Tasks để đồng bộ 2 chiều tự động"
         : "Đăng nhập Google 1 lần để đồng bộ danh sách việc cần làm 2 chiều");
-    gSyncRow.appendChild(rowText(gStatusTitle, gStatusDesc));
+    const gStatusRowText = el("div", "row-txt");
+    gStatusRowText.appendChild(el("div", "row-t", gStatusTitle));
+    const gDescEl = el("div", "row-d");
+    gDescEl.textContent = googleTasksStatus.connected
+      ? `Tự động đồng bộ 2 chiều với Google Tasks trên điện thoại${googleTasksStatus.last_sync ? ` · Đồng bộ lúc ${googleTasksStatus.last_sync}` : ""}`
+      : gStatusDesc;
+    gStatusRowText.appendChild(gDescEl);
+    gSyncRow.appendChild(gStatusRowText);
     const gBtnWrap = el("div", "connection-actions");
     let inpCid = null;
     let inpCsec = null;
@@ -4499,10 +4558,17 @@ const RENDER = {
           } catch (_) {}
           let deletedIds = [];
           try {
-            const rawDel = localStorage.getItem("island_gtasks_deleted");
+            const rawDelFile = await invoke("load_data_file", { filename: "gtasks_deleted.txt" }).catch(() => "");
+            const rawDel = rawDelFile || localStorage.getItem("island_gtasks_deleted");
             if (rawDel) {
               const parsedDel = JSON.parse(rawDel);
-              if (Array.isArray(parsedDel)) deletedIds = parsedDel;
+              if (Array.isArray(parsedDel)) deletedIds = parsedDel.filter(Boolean);
+            }
+            if (localStorage.getItem("island_gtasks_deleted") !== null) {
+              if (!rawDelFile && deletedIds.length > 0) {
+                await invoke("save_data_file", { filename: "gtasks_deleted.txt", content: JSON.stringify(deletedIds) }).catch(() => {});
+              }
+              localStorage.removeItem("island_gtasks_deleted");
             }
           } catch (_) {}
           const res = await invoke("google_tasks_sync", {
@@ -4557,16 +4623,20 @@ const RENDER = {
         if (isGoogleAuthBusy) return;
         const liveCid = (inpCid ? inpCid.value : S.googleClientId || "").trim();
         const liveCsec = (inpCsec ? inpCsec.value : S.googleClientSecret || "").trim();
-        if (liveCid !== (S.googleClientId || "") || liveCsec !== (S.googleClientSecret || "")) {
+        const prevCid = String(S.googleClientId || "").trim();
+        const prevCsec = String(S.googleClientSecret || "").trim();
+        if (liveCid !== prevCid || (liveCsec && liveCsec !== prevCsec)) {
           S.googleClientId = liveCid;
-          S.googleClientSecret = liveCsec;
+          if (liveCsec) S.googleClientSecret = liveCsec;
           commit("googleClientId");
         }
-        if (!googleTasksStatus.has_default_creds && !googleTasksStatus.client_id && (!liveCid || !liveCsec)) {
+        let hasSavedCustomCreds = Boolean(googleTasksStatus.has_custom_secret && (liveCid || googleTasksStatus.client_id));
+        if (!googleTasksStatus.has_default_creds && !hasSavedCustomCreds && (!liveCid || !liveCsec)) {
           const latest = await invoke("google_tasks_get_status").catch(() => null);
           if (latest) googleTasksStatus = latest;
+          hasSavedCustomCreds = Boolean(googleTasksStatus.has_custom_secret && (liveCid || googleTasksStatus.client_id));
         }
-        if (!googleTasksStatus.has_default_creds && !googleTasksStatus.client_id && (!liveCid || !liveCsec)) {
+        if (!googleTasksStatus.has_default_creds && !hasSavedCustomCreds && (!liveCid || !liveCsec)) {
           if (!liveCid && inpCid) inpCid.focus();
           else if (!liveCsec && inpCsec) inpCsec.focus();
           toast("Chưa có khóa kết nối Google! Hãy mở mục nâng cao bên dưới để nạp file khóa.", "warn");
@@ -4676,15 +4746,19 @@ const RENDER = {
     });
     inpCsec = el("input", "cfg-input");
     inpCsec.type = "password";
-    inpCsec.placeholder = googleTasksStatus.has_default_creds
-      ? "Mã bí mật (để trống = dùng mặc định)"
-      : "Dán Google Client Secret";
+    inpCsec.placeholder = googleTasksStatus.has_custom_secret
+      ? "Đã lưu mã bí mật an toàn (để trống = giữ nguyên)"
+      : googleTasksStatus.has_default_creds
+        ? "Mã bí mật (để trống = dùng mặc định)"
+        : "Dán Google Client Secret";
     inpCsec.value = S.googleClientSecret || "";
     inpCsec.addEventListener("input", () => {
       S.googleClientSecret = inpCsec.value.trim();
     });
     inpCsec.addEventListener("change", () => {
-      set("googleClientSecret", inpCsec.value.trim());
+      const nextVal = inpCsec.value.trim();
+      if (!nextVal) return;
+      set("googleClientSecret", nextVal);
       toast("Đã lưu mã bí mật");
     });
     gInputs.append(inpCid, inpCsec);
@@ -4841,9 +4915,9 @@ const RENDER = {
         });
         if (!ok) return;
         const keepAuto = S.autostart;
-        Object.assign(S, { ...DEFAULTS, autostart: keepAuto, onboardingDismissed: false });
+        safeAssign(S, { ...DEFAULTS, autostart: keepAuto, onboardingDismissed: false });
         await writeSettingsToDisk();
-        emit("island-settings", { settings: S, changed: "" }).catch(() => {});
+        emit("island-settings", { settings: scrubSettingsForBroadcast(S), changed: "" }).catch(() => {});
         toast("Đã đưa cài đặt về mặc định!");
         renderPage();
       });
@@ -5207,9 +5281,10 @@ const RENDER = {
       btnChkUpd.disabled = updState.status === "downloading";
 
       if (updState.status === "up_to_date") {
-        const ban = el("div", "upd-banner is-ok", `Bạn đang dùng phiên bản mới nhất (${updState.current}).`);
+        const ban = el("div", "upd-banner is-ok");
+        ban.textContent = `Bạn đang dùng phiên bản mới nhất (${updState.current}).`;
         frag.appendChild(ban);
-        if (updState.pageUrl && updState.pageUrl.startsWith("https://")) {
+        if (isSafeExternalHttpUrl(updState.pageUrl)) {
           const actions = el("div", "upd-actions");
           actions.appendChild(mkBtn("Xem trang phát hành", "btn ghost", () => invoke("open_path_in_explorer", { path: updState.pageUrl }).catch(() => {}), "open"));
           frag.appendChild(actions);
@@ -5231,7 +5306,7 @@ const RENDER = {
 
         const actions = el("div", "upd-actions");
         actions.appendChild(mkBtn("Thử lại", "btn", () => runCheckUpdate(), "sync"));
-        if (updState.pageUrl && updState.pageUrl.startsWith("https://")) {
+        if (isSafeExternalHttpUrl(updState.pageUrl)) {
           actions.appendChild(mkBtn("Mở trang phát hành", "btn ghost", () => invoke("open_path_in_explorer", { path: updState.pageUrl }).catch(() => {}), "open"));
         }
         frag.appendChild(actions);
@@ -5296,7 +5371,7 @@ const RENDER = {
         const dlBtn = mkBtn("Tải bản mới", "btn primary", () => runDownloadUpdate());
         dlBtn.disabled = !updState.canAutoUpdate || (updState.isPersonal && !updState.personalConfirmed);
         actions.appendChild(dlBtn);
-        if (updState.pageUrl && updState.pageUrl.startsWith("https://")) {
+        if (isSafeExternalHttpUrl(updState.pageUrl)) {
           actions.appendChild(mkBtn("Xem trên GitHub", "btn ghost", () => invoke("open_path_in_explorer", { path: updState.pageUrl }).catch(() => {}), "open"));
         }
         frag.appendChild(actions);
@@ -5940,7 +6015,7 @@ document.addEventListener("contextmenu", (e) => e.preventDefault());
     if (raw && raw.trim()) {
       const parsed = JSON.parse(raw);
       hasSavedSettings = true;
-      Object.assign(S, parsed);
+      safeAssign(S, parsed);
       if (!parsed._v127AutoGpsAndAiMigrated) {
         S.weatherCity = "Auto";
         if (!parsed.aiModel || String(parsed.aiModel).startsWith("ag/gemini-3.8-flash")) {
@@ -5955,7 +6030,7 @@ document.addEventListener("contextmenu", (e) => e.preventDefault());
     const rawWth = await invoke("load_data_file", { filename: "weather.txt" });
     if (rawWth && rawWth.trim().startsWith("{")) {
       const parsed = JSON.parse(rawWth);
-      if (parsed && typeof parsed === "object") Object.assign(weatherInfo, parsed);
+      if (parsed && typeof parsed === "object") safeAssign(weatherInfo, parsed);
     }
   } catch (_) {}
   try {
@@ -6008,11 +6083,11 @@ document.addEventListener("contextmenu", (e) => e.preventDefault());
 
   await listen("island-settings-sync", (e) => {
     if (e.payload?.settings) {
-      Object.assign(S, e.payload.settings);
+      safeAssign(S, e.payload.settings);
       applySettingsWindowTheme();
     }
     if (e.payload?.water) waterToday = e.payload.water;
-    if (e.payload?.weather) Object.assign(weatherInfo, e.payload.weather);
+    if (e.payload?.weather) safeAssign(weatherInfo, e.payload.weather);
     const searchActive = !!(navSearchEl && navSearchEl.value.trim());
     if (searchActive || ["island_pet", "music", "productivity", "desktop", "windows_tools", "ai", "general"].includes(currentPage)) {
       renderPage();
@@ -6023,14 +6098,11 @@ document.addEventListener("contextmenu", (e) => e.preventDefault());
     if (isSavingFromHere) return;
     const fn = e.payload?.filename;
     if (!fn || !["settings.txt", "water.txt", "weather.txt"].includes(fn)) return;
-    let content = e.payload?.content;
-    if (typeof content !== "string" || content === "") {
-      content = await invoke("load_data_file", { filename: fn }).catch(() => "");
-    }
+    const content = await invoke("load_data_file", { filename: fn }).catch(() => "");
     if (!content) return;
     try {
       if (fn === "settings.txt") {
-        Object.assign(S, JSON.parse(content));
+        safeAssign(S, JSON.parse(content));
         applySettingsWindowTheme();
         renderPage();
       } else if (fn === "water.txt") {
@@ -6041,7 +6113,7 @@ document.addEventListener("contextmenu", (e) => e.preventDefault());
       } else if (fn === "weather.txt") {
         const wth = JSON.parse(content);
         if (wth && typeof wth === "object") {
-          Object.assign(weatherInfo, wth);
+          safeAssign(weatherInfo, wth);
           if (currentPage === "general") renderPage();
         }
       }

@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::island_wallpaper::{self, MonitorRect, VideoWallpaperStatus, WallpaperFitMode};
@@ -14,6 +15,8 @@ const BUILTIN_ASSETS_REV: &str = "6";
 const MOVEFILE_REPLACE_EXISTING: u32 = 0x00000001;
 const MOVEFILE_WRITE_THROUGH: u32 = 0x00000008;
 static THEME_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static THEME_STATE_LOCK: Mutex<()> = Mutex::new(());
+const MAX_THEME_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -834,6 +837,9 @@ pub fn validate_custom_bg_path(raw_path: &str) -> Result<(PathBuf, bool), String
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
         return Err("Đường dẫn nền tùy chỉnh không hợp lệ".to_string());
     }
+    if crate::island_search::is_unc_or_device_path(trimmed) {
+        return Err("Không hỗ trợ đường dẫn mạng UNC hoặc thiết bị cho nền tùy chỉnh".to_string());
+    }
     let p = Path::new(trimmed);
     let ext = p
         .extension()
@@ -856,6 +862,9 @@ pub fn validate_custom_bg_path(raw_path: &str) -> Result<(PathBuf, bool), String
     }
     let canon = std::fs::canonicalize(p)
         .map_err(|e| format!("Không thể mở tệp nền tùy chỉnh: {}", e))?;
+    if crate::island_wallpaper::clean_windows_path_string(&canon).is_empty() {
+        return Err("Không hỗ trợ đường dẫn mạng UNC hoặc thiết bị cho nền tùy chỉnh".to_string());
+    }
     if !canon.is_file() {
         return Err("Đường dẫn nền tùy chỉnh không phải là tệp".to_string());
     }
@@ -890,6 +899,7 @@ pub fn set_theme_pack_media_for_monitors(
     raw_path: Option<&str>,
     monitor_ids: Option<&[String]>,
 ) -> Result<ThemeMediaPrefs, String> {
+    let _theme_guard = THEME_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (_, manifest) = load_pack_manifest(data_dir, pack_id)?;
     let mut prefs = load_theme_media_prefs(data_dir);
     let clean_input = raw_path
@@ -1768,7 +1778,14 @@ pub fn list_theme_packs(data_dir: &Path) -> Result<Vec<ThemePackSummary>, String
                 &["jpg", "jpeg", "png", "webp"],
             ) {
                 Ok(p) => {
-                    if let Ok(bytes) = std::fs::read(&p) {
+                    let size_ok = std::fs::metadata(&p)
+                        .map(|m| m.len() <= MAX_THEME_PREVIEW_BYTES)
+                        .unwrap_or(false);
+                    if let Ok(bytes) = if size_ok {
+                        std::fs::read(&p)
+                    } else {
+                        Err(std::io::Error::other("preview too large"))
+                    } {
                         let mime = match p
                             .extension()
                             .and_then(|e| e.to_str())
@@ -2552,6 +2569,7 @@ pub fn apply_theme_packs_to_monitors_with_backend<B: WallpaperBackend>(
     all_monitors: &[MonitorViewport],
     backend: &B,
 ) -> Result<ThemeApplyResult, String> {
+    let _theme_guard = THEME_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _ = ensure_builtin_theme_packs(data_dir);
     let (pack_root, manifest) = load_pack_manifest(data_dir, pack_id)?;
     let mut prefs = load_theme_media_prefs(data_dir);

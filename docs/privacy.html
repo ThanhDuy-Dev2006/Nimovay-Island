@@ -137,19 +137,22 @@
 
     <article>
       <h1>Privacy Policy for Nimovay</h1>
-      <div class="meta">Effective Date: December 6, 2026 &middot; Application: Nimovay (Windows Desktop Application)</div>
+      <div class="meta">Effective Date: December 9, 2026 &middot; Application: Nimovay (Windows Desktop Application)</div>
 
       <p>
-        This Privacy Policy explains how <strong>Nimovay</strong> accesses, uses, stores, and protects information when you use the Nimovay Windows desktop application, including its optional <strong>Google Tasks</strong> synchronization feature.
+        This Privacy Policy explains how <strong>Nimovay</strong> accesses, uses, stores, and protects information when you use the Nimovay Windows desktop application, including its optional <strong>Google Tasks</strong>, <strong>Google Calendar</strong>, <strong>SoundCloud Music</strong>, <strong>Weather</strong>, <strong>LAN Send</strong>, <strong>Clipboard/Shelf</strong>, <strong>AI Copilot</strong>, and <strong>App Updater</strong> features.
       </p>
 
       <h2>1. Data Accessed Through Google OAuth 2.0</h2>
       <p>
-        Google account connection is completely optional. If you choose to click <strong>Sign in with Google</strong> inside Nimovay Settings, Nimovay opens your system browser to request access via Google OAuth 2.0 with PKCE (`S256`) and a local loopback callback (`http://127.0.0.1`). Nimovay requests only the following scopes:
+        Google account connection is completely optional. If you choose to click <strong>Sign in with Google</strong> inside Nimovay Settings (for Tasks or Calendar), Nimovay opens your system browser to request access via Google OAuth 2.0 with PKCE (<code>S256</code>) and a local loopback callback (<code>http://127.0.0.1</code>). Depending on which integration you connect, Nimovay requests only the relevant scopes:
       </p>
       <ul>
         <li>
           <code>https://www.googleapis.com/auth/tasks</code> &mdash; Allows Nimovay to read your Google Tasks task lists and tasks, create new tasks, rename or update existing tasks, mark tasks as completed or pending, and delete tasks you remove inside the Nimovay desktop interface.
+        </li>
+        <li>
+          <code>https://www.googleapis.com/auth/calendar.events</code> (or read/sync scopes requested during Calendar link) &mdash; Allows Nimovay to read and synchronize your Google Calendar events into the local Nimovay Today/Calendar panel when you enable Google Calendar sync.
         </li>
         <li>
           <code>https://www.googleapis.com/auth/userinfo.email</code> &mdash; Allows Nimovay to retrieve and display the email address of your connected Google account in Settings so you can identify which account is currently synced.
@@ -175,10 +178,10 @@
         Nimovay runs locally on your Windows PC. The Nimovay developer does <strong>not</strong> operate any central server or cloud database that collects, relays, or stores your Google OAuth tokens, email address, or tasks.
       </p>
       <ul>
-        <li>All communication for Google OAuth and Google Tasks synchronization occurs directly between your Windows device and official Google API endpoints over HTTPS (`oauth2.googleapis.com` and `tasks.googleapis.com`).</li>
-        <li>OAuth `access_token` and `refresh_token` credentials are saved exclusively on your local PC in `google_tasks.txt`, encrypted with the current Windows user's **Windows Data Protection API (DPAPI)**.</li>
-        <li>Your synced to-do items are cached locally in `todo.txt` inside your local Nimovay application data folder so your tasks remain available offline.</li>
-        <li>If you use Nimovay's local Backup Export feature, `google_tasks.txt` and OAuth secrets are automatically excluded and scrubbed from backup files.</li>
+        <li>All communication for Google OAuth, Google Tasks, and Google Calendar synchronization occurs directly between your Windows device and official Google API endpoints over HTTPS (<code>oauth2.googleapis.com</code>, <code>tasks.googleapis.com</code>, and <code>www.googleapis.com</code>).</li>
+        <li>OAuth <code>access_token</code>, <code>refresh_token</code>, and any custom Google OAuth <code>client_secret</code> are saved exclusively on your local PC in DPAPI-encrypted files (<code>google_tasks.txt</code>, <code>google_calendar.txt</code>, and <code>google_client_secret.dat</code>) protected by the current Windows user's <strong>Windows Data Protection API (DPAPI)</strong>.</li>
+        <li>Your synced to-do items, calendar events, notes, clipboard history, and preferences are stored locally in your Nimovay application data folder. Secrets are never broadcast to secondary windows or included in settings/backup exports.</li>
+        <li>If you use Nimovay's local Backup Export feature, OAuth credential files (<code>google_tasks.txt</code>, <code>google_calendar.txt</code>, <code>google_client_secret.dat</code>) and embedded secrets are automatically excluded and scrubbed.</li>
       </ul>
 
       <div class="notice">
@@ -189,15 +192,19 @@
       <h2>4. Data Retention, Deletion &amp; Revoking Access</h2>
       <p>You stay in complete control of your data at all times:</p>
       <ul>
-        <li><strong>Disconnect inside Nimovay:</strong> Open <em>Nimovay Settings &rarr; Calendar, Tasks &amp; Health</em> and click <strong>Ngắt kết nối (Disconnect)</strong>. Nimovay immediately clears and removes stored OAuth tokens from your local encrypted `google_tasks.txt` file.</li>
+        <li><strong>Disconnect inside Nimovay:</strong> Open <em>Nimovay Settings &rarr; Calendar, Tasks &amp; Health</em> and click <strong>Disconnect (Ngắt kết nối)</strong>. Nimovay sends an OAuth revocation request to <code>oauth2.googleapis.com/revoke</code> (best-effort) and immediately clears stored OAuth tokens and pre-update backups on your PC.</li>
         <li><strong>Revoke via Google Account:</strong> Visit <a href="https://myaccount.google.com/permissions" target="_blank" rel="noopener noreferrer">Google Account Permissions</a> and remove access for <strong>Nimovay</strong>.</li>
-        <li><strong>Remove local data:</strong> Uninstalling Nimovay or deleting its local data directory removes all locally cached tasks and preferences from your device.</li>
+        <li><strong>Remove local data:</strong> Uninstalling Nimovay removes the application binaries and HKCU startup registry entries (<code>Run</code> and <code>StartupApproved\Run</code>). Your local preferences, cache, and DPAPI-encrypted tokens in <code>%APPDATA%\Nimovay</code> (or the portable directory next to the executable) are preserved across upgrades unless you delete that directory manually or disconnect accounts inside Settings.</li>
       </ul>
 
-      <h2>5. Other Optional Application Features</h2>
-      <p>
-        Other optional features in Nimovay (such as weather forecasts, local media playback, desktop widgets, or optional AI Gateway requests using an endpoint and key you provide) operate independently and never receive your Google Tasks OAuth tokens or task lists unless you manually copy text yourself.
-      </p>
+      <h2>5. Other Optional Online &amp; Local Application Features</h2>
+      <ul>
+        <li><strong>Weather &amp; Geolocation:</strong> Requests forecasts over HTTPS from <code>api.open-meteo.com</code> using Windows location services, approximate IP geolocation (<code>ipwho.is</code>, <code>ipapi.co</code>), or your manually chosen city, and optional reverse geocoding via <code>nominatim.openstreetmap.org</code>.</li>
+        <li><strong>SoundCloud Music Playback &amp; Lyrics:</strong> Streams tracks and optionally connects to SoundCloud via HTTPS (<code>api-v2.soundcloud.com</code>, <code>soundcloud.com</code>, or a user-selected Motly auth gateway); optional lyric/track lookups query <code>lrclib.net</code>, <code>music.163.com</code>, or <code>youtube.com</code>, and SoundCloud session cookies/tokens are stored locally using DPAPI encryption.</li>
+        <li><strong>AI Copilot:</strong> Disabled unless invoked by you and configured with your own HTTPS AI API endpoint/key; selected text or user-dropped files are sent only to your configured endpoint.</li>
+        <li><strong>Application Updates:</strong> Checks official GitHub Releases (<code>api.github.com</code> / <code>github.com/ThanhDuy-Dev2006/Nimovay-Island</code>) over HTTPS and verifies download integrity before installation.</li>
+        <li><strong>LAN Send &amp; Windows Tools:</strong> Temporarily serves files you explicitly choose over a local network bearer-token URL until closed or expired.</li>
+      </ul>
 
       <h2>6. Changes to This Policy</h2>
       <p>

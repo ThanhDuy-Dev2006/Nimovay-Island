@@ -113,6 +113,306 @@ static TODO_FILE_LOCK: Mutex<()> = Mutex::new(());
 static WIDGET_FILE_LOCK: Mutex<()> = Mutex::new(());
 static WIDGET_FILE_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static TODO_FILE_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EXEC_SHORTCUT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static AUTHORIZED_USER_PATHS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+
+pub(crate) fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let max_len = ab.len().max(bb.len());
+    let mut diff: u8 = if ab.len() == bb.len() { 0 } else { 1 };
+    for i in 0..max_len {
+        let x = ab.get(i).copied().unwrap_or(0);
+        let y = bb.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub(crate) fn system32_binary(rel_path: &str) -> PathBuf {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemDirectoryW(lpBuffer: *mut u16, uSize: u32) -> u32;
+    }
+    let mut buf = [0u16; 520];
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let base = if n > 0 && n < buf.len() {
+        PathBuf::from(String::from_utf16_lossy(&buf[..n]))
+    } else {
+        std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("System32")
+    };
+    base.join(rel_path)
+}
+
+pub(crate) fn windows_binary(rel_path: &str) -> PathBuf {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetWindowsDirectoryW(lpBuffer: *mut u16, uSize: u32) -> u32;
+    }
+    let mut buf = [0u16; 520];
+    let n = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let base = if n > 0 && n < buf.len() {
+        PathBuf::from(String::from_utf16_lossy(&buf[..n]))
+    } else {
+        std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+    };
+    base.join(rel_path)
+}
+
+pub(crate) fn is_blocked_lolbin_exe(path: &Path) -> bool {
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        fname.as_str(),
+        "cmd.exe"
+            | "powershell.exe"
+            | "powershell_ise.exe"
+            | "pwsh.exe"
+            | "wt.exe"
+            | "mshta.exe"
+            | "wscript.exe"
+            | "cscript.exe"
+            | "rundll32.exe"
+            | "regsvr32.exe"
+            | "certutil.exe"
+            | "certreq.exe"
+            | "bitsadmin.exe"
+            | "msiexec.exe"
+            | "schtasks.exe"
+            | "reg.exe"
+            | "regedit.exe"
+            | "wmic.exe"
+            | "forfiles.exe"
+            | "pcalua.exe"
+            | "conhost.exe"
+            | "bash.exe"
+            | "wsl.exe"
+            | "msbuild.exe"
+            | "installutil.exe"
+            | "odbcconf.exe"
+            | "cmstp.exe"
+            | "mavinject.exe"
+            | "expand.exe"
+            | "extrac32.exe"
+            | "presentationhost.exe"
+            | "scriptrunner.exe"
+            | "xwizard.exe"
+            | "winget.exe"
+            | "ftp.exe"
+            | "syncappvpublishingserver.exe"
+            | "hh.exe"
+            | "control.exe"
+            | "explorer.exe"
+            | "curl.exe"
+            | "tar.exe"
+    )
+}
+
+fn normalize_path_for_acl(path: &Path) -> Option<PathBuf> {
+    let raw = path.to_string_lossy();
+    if island_search::is_unc_or_device_path(&raw) {
+        return None;
+    }
+    let canon = std::fs::canonicalize(path).ok()?;
+    let c_str = canon.to_string_lossy().to_string();
+    let stripped = c_str.strip_prefix(r"\\?\").unwrap_or(&c_str);
+    if island_search::is_unc_or_device_path(stripped) {
+        return None;
+    }
+    Some(PathBuf::from(stripped.to_ascii_lowercase()))
+}
+
+pub(crate) fn is_forbidden_sensitive_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if island_search::is_unc_or_device_path(&raw) {
+        return true;
+    }
+    let check_path = normalize_path_for_acl(path).unwrap_or_else(|| {
+        PathBuf::from(raw.trim_start_matches(r"\\?\").to_ascii_lowercase())
+    });
+    let norm = check_path.to_string_lossy().replace('/', "\\");
+    let fname = check_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if fname.starts_with(".env")
+        || matches!(
+            fname.as_str(),
+            "google_tasks.txt"
+                | "google_calendar.txt"
+                | "google_client_secret.dat"
+                | "client_secret.json"
+                | "music_account.dat"
+                | "settings.txt"
+                | "clipboard.txt"
+                | "notes.txt"
+                | "calendar_store.json"
+                | "calendar_events.txt"
+                | "cookies.sqlite"
+                | "cookies.sqlite-wal"
+                | "login data"
+                | "local state"
+                | "web data"
+                | "id_rsa"
+                | "id_ed25519"
+                | "id_ecdsa"
+                | "authorized_keys"
+                | "credentials"
+        )
+        || fname.starts_with("client_secret")
+    {
+        return true;
+    }
+
+    if norm.contains("\\.ssh\\")
+        || norm.contains("\\.gnupg\\")
+        || norm.contains("\\.aws\\")
+        || norm.ends_with("\\.ssh")
+        || norm.ends_with("\\.gnupg")
+        || norm.ends_with("\\.aws")
+    {
+        return true;
+    }
+
+    let base_dir = data_base_dir();
+    let base_norm = base_dir
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_ascii_lowercase()
+        .trim_end_matches('\\')
+        .to_string();
+    let snippets_norm = format!("{}\\snippets", base_norm);
+    let quick_norm = format!("{}\\quick", base_norm);
+    if !base_norm.is_empty() && (norm == base_norm || norm.starts_with(&format!("{}\\", base_norm)))
+    {
+        if norm.starts_with(&format!("{}\\", snippets_norm))
+            || norm.starts_with(&format!("{}\\", quick_norm))
+        {
+            return false;
+        }
+        return true;
+    }
+
+    false
+}
+
+fn register_authorized_user_path(path: &Path) {
+    if is_forbidden_sensitive_path(path) {
+        return;
+    }
+    let Some(norm) = normalize_path_for_acl(path) else {
+        return;
+    };
+    let lock = AUTHORIZED_USER_PATHS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut list) = lock.lock() {
+        if let Some(pos) = list.iter().position(|p| p == &norm) {
+            list.remove(pos);
+        }
+        list.push(norm);
+        if list.len() > 512 {
+            let excess = list.len() - 512;
+            list.drain(0..excess);
+        }
+    }
+}
+
+fn is_authorized_user_path(path: &Path) -> bool {
+    if is_forbidden_sensitive_path(path) {
+        return false;
+    }
+    let Some(norm) = normalize_path_for_acl(path) else {
+        return false;
+    };
+    let Some(lock) = AUTHORIZED_USER_PATHS.get() else {
+        return false;
+    };
+    lock.lock().map(|list| list.iter().any(|p| p == &norm)).unwrap_or(false)
+}
+
+static SHELF_DISK_RESTORED: AtomicBool = AtomicBool::new(false);
+
+fn register_shelf_paths_from_disk_content(raw_json: &str) {
+    if let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(raw_json) {
+        for item in arr.into_iter().take(128) {
+            if let Some(p_str) = item.get("path").and_then(|v| v.as_str()) {
+                let t = p_str.trim();
+                if !t.is_empty()
+                    && !t.to_ascii_lowercase().starts_with("http://")
+                    && !t.to_ascii_lowercase().starts_with("https://")
+                {
+                    register_authorized_user_path(Path::new(t));
+                }
+            }
+        }
+    }
+}
+
+fn restore_shelf_paths_once() {
+    if SHELF_DISK_RESTORED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let path = app_file_path("shelf.txt");
+    if let Ok(content) = std::fs::read_to_string(&path) {
+        register_shelf_paths_from_disk_content(&content);
+    }
+}
+
+fn sanitize_shelf_json_for_save(raw_json: &str) -> String {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        return "[]".to_string();
+    }
+    let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return "[]".to_string();
+    };
+    let mut kept = Vec::new();
+    for item in arr.into_iter().take(128) {
+        if let Some(p_str) = item.get("path").and_then(|v| v.as_str()) {
+            let t = p_str.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let lower = t.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                if sanitize_shelf_url(t).is_err() {
+                    continue;
+                }
+            } else if !is_authorized_user_path(Path::new(t)) {
+                continue;
+            }
+            kept.push(item);
+        } else {
+            kept.push(item);
+        }
+    }
+    serde_json::to_string(&kept).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn cleanup_token_backups_for_file(filename: &str) {
+    let backups_dir = data_base_dir().join("updates").join("backups");
+    let Ok(entries) = std::fs::read_dir(&backups_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if dir.is_dir() {
+            let target = dir.join(filename);
+            if target.exists() {
+                let _ = std::fs::remove_file(&target);
+            }
+        }
+    }
+}
 
 /// Vùng màn hình (toạ độ vật lý) đang chứa tai thỏ
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -544,10 +844,14 @@ fn format_file_size(bytes: u64) -> String {
 // SMART MULTI-ENGINE LYRICS FETCHER
 // ============================================================
 fn curl_get(url: &str, referer: Option<&str>) -> Option<String> {
-    let mut cmd = std::process::Command::new("curl");
+    let mut cmd = std::process::Command::new(system32_binary("curl.exe"));
     cmd.creation_flags(CREATE_NO_WINDOW)
         .arg("-s")
         .arg("-L")
+        .arg("--proto")
+        .arg("=https")
+        .arg("--proto-redir")
+        .arg("=https")
         .arg("--connect-timeout")
         .arg("3")
         .arg("--max-time")
@@ -568,10 +872,14 @@ fn curl_get(url: &str, referer: Option<&str>) -> Option<String> {
 }
 
 fn curl_post_form(url: &str, form_body: &str, referer: &str) -> Option<String> {
-    let out = std::process::Command::new("curl")
+    let out = std::process::Command::new(system32_binary("curl.exe"))
         .creation_flags(CREATE_NO_WINDOW)
         .arg("-s")
         .arg("-L")
+        .arg("--proto")
+        .arg("=https")
+        .arg("--proto-redir")
+        .arg("=https")
         .arg("--max-time")
         .arg("6")
         .arg("-X")
@@ -592,10 +900,14 @@ fn curl_post_form(url: &str, form_body: &str, referer: &str) -> Option<String> {
 }
 
 fn curl_get_with_ua(url: &str, ua: &str, timeout_secs: u32) -> Option<String> {
-    let out = std::process::Command::new("curl")
+    let out = std::process::Command::new(system32_binary("curl.exe"))
         .creation_flags(CREATE_NO_WINDOW)
         .arg("-s")
         .arg("-L")
+        .arg("--proto")
+        .arg("=https")
+        .arg("--proto-redir")
+        .arg("=https")
         .arg("--connect-timeout")
         .arg("3")
         .arg("--max-time")
@@ -698,9 +1010,11 @@ fn ensure_data_file_window_allowed(label: &str, filename: &str, write: bool) -> 
             "desktop_widgets",
             "desktop_widgets_*",
         ],
-        ("focus.txt" | "shelf.txt" | "notifications.txt" | "ai_history.txt", _) => {
-            &["main", "notch_*", "settings"]
-        }
+        (
+            "focus.txt" | "shelf.txt" | "notifications.txt" | "ai_history.txt"
+            | "gtasks_deleted.txt",
+            _,
+        ) => &["main", "notch_*", "settings"],
         _ => return Err("Invalid data file name".to_string()),
     };
     ensure_window_allowed(label, allowed)
@@ -878,14 +1192,8 @@ pub(crate) fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String>
     Ok(())
 }
 
-const DEFAULT_AI_API_KEY: &str = match option_env!("ISLAND_AI_API_KEY") {
-    Some(v) => v,
-    None => "",
-};
-const DEFAULT_AI_ENDPOINT: &str = match option_env!("ISLAND_AI_ENDPOINT") {
-    Some(v) => v,
-    None => "",
-};
+const DEFAULT_AI_API_KEY: &str = "";
+const DEFAULT_AI_ENDPOINT: &str = "";
 
 fn pick_first_non_empty<'a>(candidates: &[Option<&'a str>]) -> String {
     for candidate in candidates.iter().flatten() {
@@ -933,11 +1241,63 @@ fn validate_curl_ai_url(url_str: &str) -> Result<bool, String> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Endpoint AI không được chứa thông tin đăng nhập".into());
     }
+    let host_raw = parsed
+        .host_str()
+        .ok_or_else(|| "Endpoint AI thiếu tên miền".to_string())?;
+    let host = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     match parsed.scheme() {
-        "https" if parsed.host_str().is_some() => Ok(true),
-        "http" if parsed.host_str().is_some_and(is_loopback_host) => Ok(false),
+        "https" => {
+            if host.ends_with(".local") || host.ends_with(".internal") || host == "localhost" {
+                return Err("Không cho phép Endpoint AI nội bộ".into());
+            }
+            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                if motly::api::is_non_public_ip(ip) {
+                    return Err("Không cho phép địa chỉ IP nội bộ cho Endpoint AI".into());
+                }
+            }
+            Ok(true)
+        }
+        "http" if is_loopback_host(host_raw) => Ok(false),
         _ => Err("Giao thức Endpoint AI không được phép".into()),
     }
+}
+
+fn resolve_and_pin_curl_ai_target(url_str: &str) -> Result<(bool, Option<String>), String> {
+    let is_https = validate_curl_ai_url(url_str)?;
+    if !is_https {
+        return Ok((false, None));
+    }
+    let parsed = url::Url::parse(url_str).map_err(|_| "Endpoint AI không hợp lệ".to_string())?;
+    let host_raw = parsed
+        .host_str()
+        .ok_or_else(|| "Endpoint AI thiếu tên miền".to_string())?;
+    let host_clean = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host_clean.parse::<std::net::IpAddr>().is_ok() {
+        return Ok((true, None));
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<std::net::SocketAddr> = (host_clean.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|_| format!("Không thể phân giải DNS cho Endpoint AI ({host_clean})"))?
+        .collect();
+    if addrs.is_empty() || addrs.iter().any(|a| motly::api::is_non_public_ip(a.ip())) {
+        return Err("Tên miền Endpoint AI phân giải về địa chỉ IP nội bộ không được phép".into());
+    }
+    let first_ip = addrs[0].ip();
+    let ip_fmt = match first_ip {
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+        std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    Ok((true, Some(format!("{host_clean}:{port}:{ip_fmt}"))))
 }
 
 fn resolve_and_validate_ai_target_with_backend(
@@ -1058,9 +1418,9 @@ fn curl_post_json(
     bearer_token: Option<&str>,
     timeout_secs: u32,
 ) -> Result<String, String> {
-    let is_https = validate_curl_ai_url(url)?;
+    let (is_https, pin_opt) = resolve_and_pin_curl_ai_target(url)?;
     // Sử dụng chế độ `-K -` đọc cấu hình ẩn qua đường ống stdin ẩn danh để KHÔNG bao giờ lộ URL hay API Key trên dòng lệnh của tiến trình curl.exe
-    let mut cmd = std::process::Command::new("curl");
+    let mut cmd = std::process::Command::new(system32_binary("curl.exe"));
     cmd.creation_flags(CREATE_NO_WINDOW)
         .arg("-s")
         .arg("--max-redirs")
@@ -1068,9 +1428,11 @@ fn curl_post_json(
         .arg("--proto")
         .arg(if is_https { "=https" } else { "=http" })
         .arg("--max-time")
-        .arg(timeout_secs.to_string())
-        .arg("-K")
-        .arg("-");
+        .arg(timeout_secs.to_string());
+    if let Some(pin) = pin_opt {
+        cmd.arg("--resolve").arg(pin);
+    }
+    cmd.arg("-K").arg("-");
 
     cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::piped());
@@ -1145,8 +1507,8 @@ fn curl_stream_ai_chat(
     _caller_label: &str,
     req_id: &str,
 ) -> Result<String, String> {
-    let is_https = validate_curl_ai_url(url)?;
-    let mut cmd = std::process::Command::new("curl");
+    let (is_https, pin_opt) = resolve_and_pin_curl_ai_target(url)?;
+    let mut cmd = std::process::Command::new(system32_binary("curl.exe"));
     cmd.creation_flags(CREATE_NO_WINDOW)
         .arg("-s")
         .arg("--max-redirs")
@@ -1155,8 +1517,11 @@ fn curl_stream_ai_chat(
         .arg(if is_https { "=https" } else { "=http" })
         .arg("-N")
         .arg("--max-time")
-        .arg(timeout_secs.to_string())
-        .arg("-K")
+        .arg(timeout_secs.to_string());
+    if let Some(pin) = pin_opt {
+        cmd.arg("--resolve").arg(pin);
+    }
+    cmd.arg("-K")
         .arg("-");
 
     cmd.stdin(std::process::Stdio::piped());
@@ -3458,6 +3823,9 @@ fn read_file_for_ai(window: tauri::Window, path: String) -> Result<AiFileAttachm
     if !p.exists() {
         return Err("Tệp không tồn tại".to_string());
     }
+    if !is_authorized_user_path(p) {
+        return Err("Chỉ cho phép đọc tệp đã được kéo thả vào ứng dụng".to_string());
+    }
     let name = p
         .file_name()
         .and_then(|n| n.to_str())
@@ -4078,7 +4446,7 @@ fn resolve_app_data_dir() -> PathBuf {
         if let Some(dir) = exe.parent() {
             // Kiểm tra quyền ghi vào thư mục cạnh .exe một lần duy nhất khi khởi động
             let test_path = dir.join(".island_write_test");
-            if let Ok(f) = OpenOptions::new().write(true).create(true).open(&test_path) {
+            if let Ok(f) = OpenOptions::new().write(true).create(true).truncate(true).open(&test_path) {
                 drop(f);
                 let _ = std::fs::remove_file(&test_path);
                 // Preserve an installed profile when the renamed executable has no portable settings yet.
@@ -4123,7 +4491,7 @@ fn scrub_embedded_vault_key_from_settings(raw: &str) -> (String, bool) {
     if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&out) {
         if let Some(obj) = v.as_object_mut() {
             let mut json_changed = false;
-            for field in ["aiKey", "aiApiKey", "aiEndpoint"] {
+            for field in ["aiKey", "aiApiKey", "aiEndpoint", "geminiApiKey"] {
                 if let Some(val) = obj.get(field) {
                     let is_non_empty = match val {
                         serde_json::Value::String(s) => !s.trim().is_empty(),
@@ -4171,7 +4539,13 @@ fn scrub_settings_value_for_emit(raw: &str) -> serde_json::Value {
     let mut val = serde_json::from_str::<serde_json::Value>(&stripped)
         .unwrap_or_else(|_| serde_json::json!({}));
     if let Some(obj) = val.as_object_mut() {
-        for secret_key in ["googleClientSecret", "aiKey", "aiApiKey", "aiEndpoint"] {
+        for secret_key in [
+            "googleClientSecret",
+            "aiKey",
+            "aiApiKey",
+            "aiEndpoint",
+            "geminiApiKey",
+        ] {
             obj.remove(secret_key);
         }
     }
@@ -4411,6 +4785,51 @@ fn save_widget_changes(window: tauri::Window, app_handle: tauri::AppHandle, base
     Ok(WidgetSaveResult { content: merged, revision })
 }
 
+fn sync_google_client_secret_from_settings_json_at(raw: &str, dat_path: &Path) -> String {
+    if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(raw) {
+        if let Some(obj) = v.as_object_mut() {
+            let clear_requested = obj
+                .remove("clearGoogleClientSecret")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let mut modified = clear_requested;
+            if let Some(sec_val) = obj.get("googleClientSecret").and_then(|x| x.as_str()) {
+                let trimmed = sec_val.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(enc) = dpapi_encrypt_text(trimmed) {
+                        let _ = atomic_write_file(dat_path, enc.as_bytes());
+                    }
+                } else if clear_requested {
+                    let _ = std::fs::remove_file(dat_path);
+                }
+                obj.remove("googleClientSecret");
+                modified = true;
+            } else if clear_requested {
+                let _ = std::fs::remove_file(dat_path);
+            }
+            if modified {
+                if let Ok(s) = serde_json::to_string_pretty(&v) {
+                    return s;
+                }
+            }
+        }
+    }
+    raw.to_string()
+}
+
+fn sync_google_client_secret_from_settings_json(raw: &str) -> String {
+    let dat_path = app_file_path("google_client_secret.dat");
+    sync_google_client_secret_from_settings_json_at(raw, &dat_path)
+}
+
+fn load_google_client_secret_dpapi() -> String {
+    let dat_path = app_file_path("google_client_secret.dat");
+    let Ok(raw) = std::fs::read_to_string(&dat_path) else {
+        return String::new();
+    };
+    dpapi_decrypt_text(raw.trim()).unwrap_or_default().trim().to_string()
+}
+
 #[tauri::command]
 fn save_data_file(
     window: tauri::Window,
@@ -4432,12 +4851,16 @@ fn save_data_file(
         | "dock_pins.txt"
         | "cc_layout.txt"
         | "desktop_widgets.txt"
-        | "quick_actions.txt" => filename,
+        | "quick_actions.txt"
+        | "gtasks_deleted.txt" => filename,
         _ => return Err("Invalid data file name".to_string()),
     };
     ensure_data_file_window_allowed(window.label(), &safe_name, true)?;
     let final_content = if safe_name == "settings.txt" {
-        scrub_embedded_vault_key_from_settings(&content).0
+        let (scrubbed, _) = scrub_embedded_vault_key_from_settings(&content);
+        sync_google_client_secret_from_settings_json(&scrubbed)
+    } else if safe_name == "shelf.txt" {
+        sanitize_shelf_json_for_save(&content)
     } else if safe_name == "desktop_widgets.txt" {
         sanitize_desktop_widgets_json(&content)?
     } else {
@@ -4479,7 +4902,8 @@ fn load_data_file(window: tauri::Window, filename: String) -> Result<String, Str
         | "dock_pins.txt"
         | "cc_layout.txt"
         | "desktop_widgets.txt"
-        | "quick_actions.txt" => filename,
+        | "quick_actions.txt"
+        | "gtasks_deleted.txt" => filename,
         _ => return Err("Invalid data file name".to_string()),
     };
     ensure_data_file_window_allowed(window.label(), &safe_name, false)?;
@@ -4493,13 +4917,19 @@ fn load_data_file(window: tauri::Window, filename: String) -> Result<String, Str
         .map_err(|e| e.to_string())?;
     if safe_name == "settings.txt" {
         let (scrubbed, changed) = scrub_embedded_vault_key_from_settings(&content);
-        if changed {
-            let _ = atomic_write_file(&path, scrubbed.as_bytes());
+        let migrated = strip_google_client_secret_from_settings(&scrubbed);
+        if changed || migrated != scrubbed {
+            if migrated != scrubbed {
+                let _ = sync_google_client_secret_from_settings_json(&scrubbed);
+            }
+            let _ = atomic_write_file(&path, migrated.as_bytes());
         }
-        if window.label() != "settings" {
-            return Ok(strip_google_client_secret_from_settings(&scrubbed));
+        return Ok(migrated);
+    }
+    if safe_name == "shelf.txt" {
+        if !SHELF_DISK_RESTORED.swap(true, Ordering::SeqCst) {
+            register_shelf_paths_from_disk_content(&content);
         }
-        return Ok(scrubbed);
     }
     Ok(content)
 }
@@ -5077,13 +5507,13 @@ fn open_path_in_explorer(window: tauri::Window, path: String) -> Result<(), Stri
     let validated = validate_open_path_for_window(window.label(), &path)?;
     let lower = validated.to_ascii_lowercase();
     if lower.ends_with(".islandtext") && !lower.starts_with("https://") && !lower.starts_with("shell:") {
-        std::process::Command::new("notepad.exe")
+        std::process::Command::new(system32_binary("notepad.exe"))
             .arg(&validated)
             .spawn()
             .map_err(|e| e.to_string())?;
         return Ok(());
     }
-    std::process::Command::new("explorer")
+    std::process::Command::new(windows_binary("explorer.exe"))
         .arg(&validated)
         .spawn()
         .map_err(|e| e.to_string())?;
@@ -5299,26 +5729,18 @@ pub(crate) fn validate_rail_shortcut(
             let installed = detect_installed_browsers();
             if let Some(found) = installed
                 .into_iter()
-                .find(|b| b.id.eq_ignore_ascii_case(b_trim) && !b.exe_path.is_empty())
+                .find(|b| {
+                    !b.exe_path.is_empty()
+                        && (b.id.eq_ignore_ascii_case(b_trim)
+                            || b.exe_path.eq_ignore_ascii_case(b_trim))
+                })
             {
                 return Ok(RailLaunchPlan::ProgramWithArg {
                     exe: found.exe_path,
                     arg: Some(clean_url),
                 });
             }
-            let b_lower = b_trim.to_ascii_lowercase();
-            if !b_trim.starts_with(r"\\")
-                && !b_trim.starts_with("//")
-                && !b_trim.starts_with('-')
-                && b_lower.ends_with(".exe")
-                && std::path::Path::new(b_trim).is_file()
-            {
-                return Ok(RailLaunchPlan::ProgramWithArg {
-                    exe: b_trim.to_string(),
-                    arg: Some(clean_url),
-                });
-            }
-            Err("Không tìm thấy trình duyệt đã chọn".to_string())
+            Err("Không tìm thấy trình duyệt đã chọn trong danh sách đã cài đặt".to_string())
         }
         "folder" => {
             const SAFE_SHELL_FOLDERS: &[&str] = &[
@@ -5375,14 +5797,34 @@ pub(crate) fn validate_rail_shortcut(
                 return Err("Chỉ hỗ trợ ứng dụng .exe hoặc lối tắt .lnk".to_string());
             }
             let p = std::path::Path::new(trimmed);
-            if !p.is_file() {
+            let Ok(canon) = std::fs::canonicalize(p) else {
                 return Err("Không tìm thấy tệp ứng dụng".to_string());
+            };
+            let canon_str = canon.to_string_lossy().to_string();
+            let canon_clean = canon_str.strip_prefix(r"\\?\").unwrap_or(&canon_str).to_string();
+            if island_search::is_unc_or_device_path(&canon_clean) || !canon.is_file() {
+                return Err("Đường dẫn ứng dụng không hợp lệ".to_string());
+            }
+            if is_blocked_lolbin_exe(&canon) {
+                return Err("Không cho phép chạy công cụ hệ thống nguy hiểm".to_string());
             }
             if lower.ends_with(".lnk") {
-                Ok(RailLaunchPlan::ExplorerArg(trimmed.to_string()))
+                let (resolved_target, resolved_args) =
+                    unsafe { island_search::resolve_shortcut_target_and_args(&canon_clean) }
+                        .ok_or_else(|| "Không thể xác minh mục tiêu của lối tắt .lnk".to_string())?;
+                let rt_trim = resolved_target.trim();
+                let rt_lower = rt_trim.to_ascii_lowercase();
+                if island_search::is_unc_or_device_path(rt_trim)
+                    || BLOCKED_EXTS.iter().any(|ext| rt_lower.ends_with(ext))
+                    || is_blocked_lolbin_exe(Path::new(rt_trim))
+                    || island_search::has_suspicious_shortcut_args(&resolved_args)
+                {
+                    return Err("Lối tắt trỏ tới mục tiêu hoặc tham số không được phép".to_string());
+                }
+                Ok(RailLaunchPlan::ExplorerArg(canon_clean))
             } else {
                 Ok(RailLaunchPlan::ProgramWithArg {
-                    exe: trimmed.to_string(),
+                    exe: canon_clean,
                     arg: None,
                 })
             }
@@ -5413,7 +5855,7 @@ fn open_widget_rail_item(
     )?;
     match validate_rail_shortcut(kind.trim(), &target, browser.as_deref())? {
         RailLaunchPlan::ExplorerArg(arg) => {
-            std::process::Command::new("explorer")
+            std::process::Command::new(windows_binary("explorer.exe"))
                 .arg(&arg)
                 .spawn()
                 .map_err(|e| e.to_string())?;
@@ -5456,10 +5898,21 @@ fn create_shelf_snippet(
         .collect::<String>()
         .trim()
         .to_string();
-    let stem = if safe_stem.is_empty() {
+    let stem_clean = safe_stem.trim_matches(|c| c == '.' || c == ' ').to_string();
+    let stem_upper = stem_clean.to_ascii_uppercase();
+    let is_reserved_dos = matches!(
+        stem_upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (stem_upper.starts_with("COM")
+        && stem_upper.len() == 4
+        && stem_upper.as_bytes()[3].is_ascii_digit())
+        || (stem_upper.starts_with("LPT")
+            && stem_upper.len() == 4
+            && stem_upper.as_bytes()[3].is_ascii_digit());
+    let stem = if stem_clean.is_empty() || is_reserved_dos {
         "Doan_van".to_string()
     } else {
-        safe_stem
+        stem_clean
     };
     let ext = if is_url { "url" } else { "islandtext" };
     let file_name = format!("{}.{}", stem, ext);
@@ -5471,7 +5924,8 @@ fn create_shelf_snippet(
     } else {
         content
     };
-    std::fs::write(&full_path, payload.as_bytes()).map_err(|e| e.to_string())?;
+    atomic_write_file(&full_path, payload.as_bytes())?;
+    register_authorized_user_path(&full_path);
     let size_str = if is_url {
         "Liên kết .url".to_string()
     } else {
@@ -5506,7 +5960,7 @@ fn reveal_path_in_explorer(window: tauri::Window, path: String) -> Result<(), St
     {
         return Err("Invalid path to reveal".to_string());
     }
-    std::process::Command::new("explorer")
+    std::process::Command::new(windows_binary("explorer.exe"))
         .arg(format!("/select,{}", trimmed))
         .spawn()
         .map_err(|e| e.to_string())?;
@@ -5627,6 +6081,8 @@ struct GoogleTasksStatus {
     email: String,
     last_sync: String,
     has_default_creds: bool,
+    #[serde(default)]
+    has_custom_secret: bool,
     client_id: String,
 }
 
@@ -5893,22 +6349,29 @@ pub(crate) fn load_default_google_oauth_creds() -> (String, String) {
 
 pub(crate) fn load_settings_google_oauth_creds() -> (String, String) {
     let path = app_file_path("settings.txt");
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return (String::new(), String::new());
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return (String::new(), String::new());
-    };
-    let cid = v
-        .get("googleClientId")
-        .and_then(|x| x.as_str())
-        .map(|s| s.trim().to_string())
+    let cid = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| {
+            v.get("googleClientId")
+                .and_then(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+        })
         .unwrap_or_default();
-    let csec = v
-        .get("googleClientSecret")
-        .and_then(|x| x.as_str())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
+    let dpapi_sec = load_google_client_secret_dpapi();
+    let csec = if !dpapi_sec.is_empty() {
+        dpapi_sec
+    } else {
+        std::fs::read_to_string(app_file_path("settings.txt"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| {
+                v.get("googleClientSecret")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.trim().to_string())
+            })
+            .unwrap_or_default()
+    };
     (cid, csec)
 }
 
@@ -5963,11 +6426,14 @@ fn resolve_google_oauth_creds(
 fn build_google_tasks_status(cfg: &GoogleTasksConfig) -> GoogleTasksStatus {
     let (cid, _) = resolve_google_oauth_creds(cfg, None, None);
     let (def_id, def_sec) = load_default_google_oauth_creds();
+    let has_custom_secret =
+        !load_google_client_secret_dpapi().trim().is_empty() || !cfg.client_secret.trim().is_empty();
     GoogleTasksStatus {
         connected: !cfg.refresh_token.trim().is_empty(),
         email: cfg.email.clone(),
         last_sync: cfg.last_sync.clone(),
         has_default_creds: !def_id.is_empty() && !def_sec.is_empty(),
+        has_custom_secret,
         client_id: cid,
     }
 }
@@ -5999,7 +6465,7 @@ pub(crate) fn url_decode_component(s: &str) -> String {
 }
 
 pub(crate) fn curl_post_form_secret(url: &str, form_body: &str, timeout_secs: u32) -> Result<String, String> {
-    let mut cmd = std::process::Command::new("curl");
+    let mut cmd = std::process::Command::new(system32_binary("curl.exe"));
     cmd.creation_flags(CREATE_NO_WINDOW)
         .arg("-s")
         .arg("--max-redirs")
@@ -6068,7 +6534,7 @@ pub(crate) fn curl_http_json_bearer_if_match(
     if_match: Option<&str>,
     timeout_secs: u32,
 ) -> Result<(u16, String), String> {
-    let mut cmd = std::process::Command::new("curl");
+    let mut cmd = std::process::Command::new(system32_binary("curl.exe"));
     cmd.creation_flags(CREATE_NO_WINDOW)
         .arg("-s")
         .arg("--max-redirs")
@@ -6214,6 +6680,15 @@ fn google_tasks_get_status(window: tauri::Window) -> Result<GoogleTasksStatus, S
     Ok(build_google_tasks_status(&cfg))
 }
 
+pub(crate) fn revoke_google_oauth_token_best_effort(token: &str) {
+    let t = token.trim();
+    if t.is_empty() {
+        return;
+    }
+    let body = format!("token={}", url_encode(t));
+    let _ = curl_post_form_secret("https://oauth2.googleapis.com/revoke", &body, 5);
+}
+
 #[tauri::command]
 async fn google_tasks_disconnect(
     window: tauri::Window,
@@ -6221,12 +6696,23 @@ async fn google_tasks_disconnect(
 ) -> Result<bool, String> {
     ensure_window_allowed(window.label(), &["main", "notch_*", "settings"])?;
     let mut cfg = load_google_tasks_config();
+    let tok_to_revoke = if !cfg.refresh_token.trim().is_empty() {
+        cfg.refresh_token.clone()
+    } else {
+        cfg.access_token.clone()
+    };
     cfg.access_token.clear();
     cfg.refresh_token.clear();
     cfg.expires_at = 0;
     cfg.email.clear();
     cfg.last_sync.clear();
     save_google_tasks_config(&cfg)?;
+    cleanup_token_backups_for_file("google_tasks.txt");
+    if !tok_to_revoke.trim().is_empty() {
+        std::thread::spawn(move || {
+            revoke_google_oauth_token_best_effort(&tok_to_revoke);
+        });
+    }
     let st = build_google_tasks_status(&cfg);
     emit_to_allowed_windows(
         &app_handle,
@@ -6302,6 +6788,7 @@ async fn google_tasks_start_auth(
 
         let deadline = Instant::now() + Duration::from_secs(180);
         let mut auth_code: Option<String> = None;
+        let mut bad_state_attempts = 0u8;
 
         while Instant::now() < deadline {
             if GOOGLE_TASKS_AUTH_SEQ.load(Ordering::SeqCst) != seq {
@@ -6341,7 +6828,10 @@ async fn google_tasks_start_auth(
                         }
                     }
 
-                    if ret_state.as_deref() != Some(state_token.as_str()) {
+                    let state_matches = ret_state
+                        .as_deref()
+                        .is_some_and(|s| constant_time_str_eq(s, &state_token));
+                    if !state_matches {
                         let html = "<!doctype html><html lang='vi'><meta charset='utf-8'><body style='font-family:Segoe UI,sans-serif;background:#0d1117;color:#f0f6fc;display:grid;place-items:center;height:100vh;margin:0'><div><h2 style='display:flex;align-items:center;gap:8px'><svg width='20' height='20' viewBox='0 0 24 24' fill='none' stroke='#fbbf24' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'><circle cx='12' cy='12' r='9'/><path d='M12 8v5M12 16.5v.5'/></svg>State xác thực không khớp</h2></div></body></html>";
                         let resp = format!(
                             "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -6350,7 +6840,11 @@ async fn google_tasks_start_auth(
                         );
                         let _ = stream.write_all(resp.as_bytes());
                         let _ = stream.flush();
-                        return Err("Mã state OAuth không hợp lệ".to_string());
+                        bad_state_attempts = bad_state_attempts.saturating_add(1);
+                        if bad_state_attempts >= 8 {
+                            return Err("Mã state OAuth không hợp lệ".to_string());
+                        }
+                        continue;
                     }
 
                     if let Some(err_str) = err_val {
@@ -7093,6 +7587,7 @@ fn setup_notch_window_events(win: &tauri::WebviewWindow, app_handle: &tauri::App
                 tauri::DragDropEvent::Drop { paths, .. } => {
                     let mut added = Vec::new();
                     for p in paths {
+                        register_authorized_user_path(p);
                         let name = p
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -9831,7 +10326,7 @@ main{{max-width:560px;margin:0 auto;padding:28px 18px}}h1{{font-size:21px;margin
 
     fn respond(s: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) {
         let head = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
             body.len()
         );
         let _ = s.write_all(head.as_bytes());
@@ -9939,7 +10434,7 @@ main{{max-width:560px;margin:0 auto;padding:28px 18px}}h1{{font-size:21px;margin
         };
         let live_size = md.len();
         let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {live_size}\r\nCache-Control: no-store\r\nContent-Disposition: attachment; filename=\"{}\"; filename*=UTF-8''{}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {live_size}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nContent-Disposition: attachment; filename=\"{}\"; filename*=UTF-8''{}\r\nConnection: close\r\n\r\n",
             ascii_name(name),
             pct(name)
         );
@@ -9995,13 +10490,17 @@ main{{max-width:560px;margin:0 auto;padding:28px 18px}}h1{{font-size:21px;margin
         let files: Vec<(String, String, u64)> = paths
             .iter()
             .filter_map(|p| {
-                let md = std::fs::metadata(p).ok().filter(|m| m.is_file())?;
-                let name = Path::new(p).file_name()?.to_string_lossy().to_string();
+                let path = Path::new(p);
+                if !crate::is_authorized_user_path(path) {
+                    return None;
+                }
+                let md = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+                let name = path.file_name()?.to_string_lossy().to_string();
                 Some((p.clone(), name, md.len()))
             })
             .collect();
         if files.is_empty() {
-            return Err("Không có tệp hợp lệ trên ổ đĩa để gửi (chưa hỗ trợ thư mục).".into());
+            return Err("Không có tệp hợp lệ đã kéo thả vào khay để gửi qua LAN.".into());
         }
         let tok = random_token()?;
         let ip = lan_ip().ok_or("Chưa kết nối mạng Wi-Fi / LAN nội bộ.")?;
@@ -10267,8 +10766,15 @@ mod island_quick {
                 WICBitmapPaletteTypeCustom,
             )
             .ok()?;
-            let mut buf = vec![0u8; (sw * sh * 4) as usize];
-            conv.CopyPixels(std::ptr::null(), sw * 4, &mut buf).ok()?;
+            if sw == 0 || sh == 0 || sw > 4096 || sh > 4096 {
+                return None;
+            }
+            let buf_len = (sw as usize)
+                .checked_mul(sh as usize)
+                .and_then(|n| n.checked_mul(4))?;
+            let stride = sw.checked_mul(4)?;
+            let mut buf = vec![0u8; buf_len];
+            conv.CopyPixels(std::ptr::null(), stride, &mut buf).ok()?;
             Some((sw, sh, buf))
         }
     }
@@ -10389,7 +10895,7 @@ mod island_quick {
             let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
                 continue;
             };
-            cmd.arg("-C").arg(dir).arg(name);
+            cmd.arg("-C").arg(dir).arg(Path::new(".").join(name));
         }
         let out = cmd
             .creation_flags(CREATE_NO_WINDOW)
@@ -10475,9 +10981,20 @@ async fn quick_file_action(
     paths: Vec<String>,
 ) -> Result<Vec<DroppedFileItem>, String> {
     ensure_window_allowed(window.label(), &["main", "notch_*"])?;
-    tauri::async_runtime::spawn_blocking(move || island_quick::run_action(&op, &paths))
+    let safe_paths: Vec<String> = paths
+        .into_iter()
+        .filter(|p| is_authorized_user_path(Path::new(p)))
+        .collect();
+    if safe_paths.is_empty() {
+        return Err("Không có tệp hợp lệ đã kéo thả vào khay để xử lý.".into());
+    }
+    let out = tauri::async_runtime::spawn_blocking(move || island_quick::run_action(&op, &safe_paths))
         .await
-        .map_err(|e| format!("Lỗi tác vụ: {e}"))?
+        .map_err(|e| format!("Lỗi tác vụ: {e}"))??;
+    for item in &out {
+        register_authorized_user_path(Path::new(&item.path));
+    }
+    Ok(out)
 }
 
 mod island_colorpick {
@@ -11516,11 +12033,39 @@ mod island_devices {
     }
 }
 
-/// Dọn sạch các tiến trình island.exe cũ (và cây tiến trình con WebView2 của chúng)
-/// để tránh trường hợp một tiến trình nền giữ khoá thư mục User Data của WebView2 khiến mở app không lên.
+fn same_canonical_exe_path(candidate: &str, self_exe_canon: &Path) -> bool {
+    let Ok(cand_canon) = std::fs::canonicalize(candidate) else {
+        return false;
+    };
+    let a = cand_canon
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_ascii_lowercase();
+    let b = self_exe_canon
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_ascii_lowercase();
+    !a.is_empty() && a == b
+}
+
+/// Dọn sạch các tiến trình cũ cùng đường dẫn thực thi và cùng phiên Windows (tránh đóng nhầm bản chạy độc lập ở thư mục khác).
 fn kill_previous_island_instances() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ProcessIdToSessionId(dwProcessId: u32, pSessionId: *mut u32) -> i32;
+    }
+    let Ok(cur_exe) = std::env::current_exe() else {
+        return;
+    };
+    let Ok(self_exe_canon) = std::fs::canonicalize(&cur_exe) else {
+        return;
+    };
+
     unsafe {
         let my_pid = GetCurrentProcessId();
+        let mut my_session: u32 = 0;
+        let has_my_session = ProcessIdToSessionId(my_pid, &mut my_session) != 0;
+
         let snap = CreateToolhelp32Snapshot(0x00000002, 0);
         if snap.is_null() || snap as isize == -1 {
             return;
@@ -11549,7 +12094,17 @@ fn kill_previous_island_instances() {
             if pid != my_pid
                 && (name == "island.exe" || name == "nimovay.exe")
             {
-                kill_pids.push(pid);
+                if has_my_session {
+                    let mut p_session: u32 = 0;
+                    if ProcessIdToSessionId(pid, &mut p_session) == 0 || p_session != my_session {
+                        continue;
+                    }
+                }
+                if let Some(other_exe) = island_shell::exe_path_of_pid(pid) {
+                    if same_canonical_exe_path(&other_exe, &self_exe_canon) {
+                        kill_pids.push(pid);
+                    }
+                }
             }
         }
         if kill_pids.is_empty() {
@@ -12669,7 +13224,7 @@ fn open_update_staging_dir(window: tauri::Window) -> Result<(), String> {
     ensure_window_allowed(window.label(), &["settings"])?;
     let dir = island_updater::staging_root_dir(&data_base_dir());
     let _ = std::fs::create_dir_all(&dir);
-    std::process::Command::new("explorer")
+    std::process::Command::new(windows_binary("explorer.exe"))
         .arg(&dir)
         .spawn()
         .map_err(|e| e.to_string())?;
@@ -12886,7 +13441,20 @@ fn exec_app_menu_shortcut(
     vks: Vec<u16>,
 ) -> Result<(), String> {
     ensure_window_allowed(window.label(), &["rail"])?;
+    if !island_shell::validate_app_menu_shortcut_request(target_hwnd, &vks) {
+        return Err("Tổ hợp phím tắt hoặc cửa sổ đích không hợp lệ".into());
+    }
+    if EXEC_SHORTCUT_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return Ok(());
+    }
     std::thread::spawn(move || {
+        struct ResetFlag;
+        impl Drop for ResetFlag {
+            fn drop(&mut self) {
+                EXEC_SHORTCUT_IN_FLIGHT.store(false, Ordering::Release);
+            }
+        }
+        let _reset = ResetFlag;
         island_shell::exec_app_menu_shortcut(target_hwnd, vks);
     });
     Ok(())
@@ -14639,6 +15207,7 @@ fn spawn_win_events_thread(app: tauri::AppHandle, own_hwnd: isize) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     kill_previous_island_instances();
+    restore_shelf_paths_once();
 
     // Tối ưu hoá cờ khởi chạy WebView2 để giảm tối đa RAM & CPU nền của Chromium mà vẫn mượt mà 100%
     unsafe {
@@ -14651,7 +15220,7 @@ pub fn run() {
                     "--disk-cache-size=1048576 ",
                     "--media-cache-size=1048576 ",
                     "--disable-gpu-shader-disk-cache ",
-                    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,AutofillServerCommunication,OptimizationHints,MediaRouter,DialMediaRouteProvider,SpareRendererForSitePerProcess,BackForwardCache ",
+                    "--disable-features=msWebOOUI,msPdfOOUI,Translate,AutofillServerCommunication,OptimizationHints,MediaRouter,DialMediaRouteProvider,SpareRendererForSitePerProcess,BackForwardCache ",
                     "--disable-background-networking ",
                     "--disable-component-update ",
                     "--disable-sync ",
@@ -18034,6 +18603,127 @@ mod wallpaper_cover_tests {
         .unwrap();
         assert_eq!(resolved.0, "https://example-router.test/v1/chat/completions");
         assert_eq!(resolved.1, "sk-test-token");
+    }
+
+    #[test]
+    fn system_binaries_and_rail_shortcut_acl_harden_execution() {
+        let curl = system32_binary("curl.exe");
+        assert!(curl.is_absolute());
+        let exp = windows_binary("explorer.exe");
+        assert!(exp.is_absolute());
+
+        // NIM-SEC-002: Reject arbitrary .exe in kind="url" and LOLBins in kind="app"
+        assert!(validate_rail_shortcut(
+            "url",
+            "https://example.com",
+            Some(r"C:\Windows\System32\mshta.exe")
+        )
+        .is_err());
+        assert!(validate_rail_shortcut("app", r"C:\Windows\System32\cmd.exe", None).is_err());
+        assert!(validate_rail_shortcut(
+            "app",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            None
+        )
+        .is_err());
+        assert!(validate_rail_shortcut("url", "https://example.com", Some("default")).is_ok());
+
+        // NIM-SEC-008: Sensitive paths blocked and unregistered files denied
+        assert!(is_forbidden_sensitive_path(Path::new(r"C:\Users\demo\.env.local")));
+        assert!(is_forbidden_sensitive_path(Path::new(r"C:\Users\demo\.ssh\id_rsa")));
+        assert!(is_forbidden_sensitive_path(&app_file_path("google_tasks.txt")));
+        assert!(is_forbidden_sensitive_path(&app_file_path("google_calendar.txt")));
+        assert!(is_forbidden_sensitive_path(Path::new(r"\\evil\share\secret.txt")));
+
+        let tmp_dir = std::env::temp_dir().join(format!("nimovay_acl_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let safe_file = tmp_dir.join("note.txt");
+        std::fs::write(&safe_file, "hello").unwrap();
+        assert!(!is_authorized_user_path(&safe_file));
+        register_authorized_user_path(&safe_file);
+        assert!(is_authorized_user_path(&safe_file));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // NIM-SEC-015: Private/metadata HTTPS SSRF blocked
+        assert!(validate_curl_ai_url("https://169.254.169.254/v1").is_err());
+        assert!(validate_curl_ai_url("https://192.168.1.50/v1").is_err());
+        assert!(validate_curl_ai_url("https://10.0.0.1/v1").is_err());
+        assert!(validate_curl_ai_url("http://127.0.0.1:11434/v1").is_ok());
+
+        // NIM-SEC-011: geminiApiKey scrubbed everywhere
+        let raw_s = r#"{"theme":"dark","geminiApiKey":"AIzaFake","googleClientSecret":"sec"}"#;
+        let emitted = scrub_settings_value_for_emit(raw_s);
+        assert!(emitted.get("geminiApiKey").is_none());
+        assert!(emitted.get("googleClientSecret").is_none());
+
+        // NIM-SEC-031: Instance path matcher isolates different directories
+        let cur_exe = std::env::current_exe().unwrap();
+        let cur_canon = std::fs::canonicalize(&cur_exe).unwrap();
+        assert!(same_canonical_exe_path(&cur_exe.to_string_lossy(), &cur_canon));
+        assert!(!same_canonical_exe_path(r"C:\Portable\OtherApp\Nimovay.exe", &cur_canon));
+    }
+
+    #[test]
+    fn settings_save_empty_secret_preserves_dpapi_file_unless_explicit_clear() {
+        let tmp_dir = std::env::temp_dir().join(format!("nimovay_sec_011_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let dat_path = tmp_dir.join("google_client_secret.dat");
+
+        // 1. Saving a non-empty secret creates DPAPI ciphertext and removes plaintext field from JSON
+        let saved1 = sync_google_client_secret_from_settings_json_at(
+            r#"{"googleClientSecret":"my-secret-value","islandScale":100}"#,
+            &dat_path,
+        );
+        assert!(dat_path.is_file());
+        assert!(!saved1.contains("my-secret-value"));
+        let cipher_before = std::fs::read_to_string(&dat_path).unwrap();
+
+        // 2. Unrelated save with googleClientSecret="" MUST preserve DPAPI file
+        let saved2 = sync_google_client_secret_from_settings_json_at(
+            r#"{"googleClientSecret":"","islandScale":105}"#,
+            &dat_path,
+        );
+        assert!(dat_path.is_file());
+        assert_eq!(std::fs::read_to_string(&dat_path).unwrap(), cipher_before);
+        assert!(!saved2.contains("googleClientSecret"));
+
+        // 3. Explicit clearGoogleClientSecret=true removes the DPAPI file
+        let saved3 = sync_google_client_secret_from_settings_json_at(
+            r#"{"clearGoogleClientSecret":true,"islandScale":105}"#,
+            &dat_path,
+        );
+        assert!(!dat_path.exists());
+        assert!(!saved3.contains("clearGoogleClientSecret"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn shelf_save_sanitizer_strips_unauthorized_paths_and_keeps_authorized() {
+        let tmp_dir = std::env::temp_dir().join(format!("nimovay_shelf_008_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let auth_file = tmp_dir.join("allowed.txt");
+        let unauth_file = tmp_dir.join("unauth.txt");
+        std::fs::write(&auth_file, "ok").unwrap();
+        std::fs::write(&unauth_file, "nope").unwrap();
+        register_authorized_user_path(&auth_file);
+
+        let payload = serde_json::json!([
+            {"name": "allowed.txt", "path": auth_file.to_string_lossy()},
+            {"name": "unauth.txt", "path": unauth_file.to_string_lossy()},
+            {"name": "valid_url", "path": "https://example.com/docs"},
+            {"name": "bad_url", "path": "javascript:alert(1)"}
+        ])
+        .to_string();
+
+        let sanitized = sanitize_shelf_json_for_save(&payload);
+        let parsed: serde_json::Value = serde_json::from_str(&sanitized).unwrap();
+        let arr = parsed.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["name"], "allowed.txt");
+        assert_eq!(arr[1]["name"], "valid_url");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
 

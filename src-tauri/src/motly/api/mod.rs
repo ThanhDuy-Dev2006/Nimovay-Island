@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, ORIGIN, REFERER, USER_AGENT};
 use reqwest::{Client, Method, StatusCode};
 use serde::de::DeserializeOwned;
+use std::net::IpAddr;
 use tokio::sync::{Mutex, RwLock};
+use url::Url;
 
 use crate::motly::config::{normalize_oauth_api_host, normalize_oauth_token};
 
@@ -71,7 +73,11 @@ impl SoundCloudClient {
             .default_headers(default_headers)
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 5 { return attempt.error("Too many redirects"); }
-                if attempt.url().scheme() != "https" || attempt.previous().last().is_some_and(|old| old.host_str() != attempt.url().host_str() || old.port_or_known_default() != attempt.url().port_or_known_default()) { return attempt.stop(); }
+                if verify_public_https_dns(attempt.url()).is_err()
+                    || attempt.previous().last().is_some_and(|old| old.host_str() != attempt.url().host_str() || old.port_or_known_default() != attempt.url().port_or_known_default())
+                {
+                    return attempt.stop();
+                }
                 attempt.follow()
             }))
             .tcp_nodelay(true)
@@ -87,7 +93,15 @@ impl SoundCloudClient {
 
         let media_http = Client::builder()
             .default_headers(media_headers.clone())
-            .redirect(reqwest::redirect::Policy::limited(10))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 8 {
+                    return attempt.error("Too many media redirects");
+                }
+                if verify_public_https_dns(attempt.url()).is_err() {
+                    return attempt.error("Blocked unsafe or non-public media redirect target");
+                }
+                attempt.follow()
+            }))
             .tcp_nodelay(true)
             .pool_max_idle_per_host(8)
             .connect_timeout(Duration::from_secs(6))
@@ -423,6 +437,106 @@ impl SoundCloudClient {
     }
 }
 
+pub(crate) fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+                || octets[0] == 0
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_non_public_ip(IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
+    !is_non_public_ip(ip)
+}
+
+pub(crate) fn verify_public_https_dns(url: &Url) -> Result<(), String> {
+    if !is_public_https_url(url) {
+        return Err("Blocked non-public or non-HTTPS URL".to_string());
+    }
+    let host_raw = url
+        .host_str()
+        .ok_or_else(|| "Missing host in URL".to_string())?;
+    let host = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return if is_public_ip(ip) {
+            Ok(())
+        } else {
+            Err("Blocked non-public literal IP".to_string())
+        };
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<std::net::SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?
+        .collect();
+    if addrs.is_empty() || addrs.iter().any(|a| !is_public_ip(a.ip())) {
+        return Err("Blocked DNS resolution to non-public IP".to_string());
+    }
+    Ok(())
+}
+
+pub(crate) fn is_public_https_url(url: &Url) -> bool {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    let host = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return !is_non_public_ip(ip);
+    }
+    true
+}
+
+pub(crate) fn is_soundcloud_auth_url(url: &Url) -> bool {
+    if !is_public_https_url(url) {
+        return false;
+    }
+    let Some(host) = url.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()) else {
+        return false;
+    };
+    host == "soundcloud.com"
+        || host.ends_with(".soundcloud.com")
+        || host == "soundcloud.cloud"
+        || host.ends_with(".soundcloud.cloud")
+}
+
 pub(crate) fn append_client_id(url: &str, client_id: &str) -> String {
     if url.contains("client_id=") {
         return url.to_string();
@@ -466,5 +580,48 @@ mod tests {
             resolve_session_hosts(Some("https://untrusted.example.com")),
             FALLBACK_OAUTH_API_HOSTS
         );
+    }
+
+    #[test]
+    fn soundcloud_auth_and_public_https_reject_suffix_bypass_and_ssrf() {
+        assert!(is_soundcloud_auth_url(
+            &Url::parse("https://api-v2.soundcloud.com/key").unwrap()
+        ));
+        assert!(is_soundcloud_auth_url(
+            &Url::parse("https://playback.media-streaming.soundcloud.cloud/k").unwrap()
+        ));
+        assert!(!is_soundcloud_auth_url(
+            &Url::parse("https://evilsoundcloud.com/key").unwrap()
+        ));
+        assert!(!is_soundcloud_auth_url(
+            &Url::parse("http://api-v2.soundcloud.com/key").unwrap()
+        ));
+        assert!(!is_public_https_url(
+            &Url::parse("http://127.0.0.1:8080/key").unwrap()
+        ));
+        assert!(!is_public_https_url(
+            &Url::parse("https://169.254.169.254/latest/meta-data/").unwrap()
+        ));
+        assert!(!is_public_https_url(
+            &Url::parse("https://192.168.1.10/admin").unwrap()
+        ));
+        assert!(!is_public_https_url(
+            &Url::parse("https://localhost/secret").unwrap()
+        ));
+    }
+
+    #[test]
+    fn public_ip_classifier_and_dns_check_reject_private_and_metadata() {
+        assert!(!is_public_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_public_ip("10.0.0.1".parse().unwrap()));
+        assert!(!is_public_ip("169.254.169.254".parse().unwrap()));
+        assert!(!is_public_ip("100.64.0.1".parse().unwrap()));
+        assert!(!is_public_ip("::1".parse().unwrap()));
+        assert!(!is_public_ip("fe80::1".parse().unwrap()));
+        assert!(!is_public_ip("fc00::1".parse().unwrap()));
+        assert!(is_public_ip("1.1.1.1".parse().unwrap()));
+        assert!(is_public_ip("2606:4700:4700::1111".parse().unwrap()));
+        assert!(verify_public_https_dns(&Url::parse("https://169.254.169.254/latest").unwrap()).is_err());
+        assert!(verify_public_https_dns(&Url::parse("https://1.1.1.1/").unwrap()).is_ok());
     }
 }
