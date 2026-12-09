@@ -71,6 +71,9 @@ static CLIPBOARD_MONITOR_ENABLED: AtomicBool = AtomicBool::new(true);
 static CLIPBOARD_EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
 static TELEMETRY_WAKE: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
 static TOPOLOGY_DIRTY: AtomicBool = AtomicBool::new(true);
+static TOPOLOGY_SETTLE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static POST_WAKE_RECOVERY_STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static POST_WAKE_NEXT_MS: AtomicU64 = AtomicU64::new(0);
 static POWER_DIRTY: AtomicBool = AtomicBool::new(true);
 static WINDOW_EVENT_DIRTY: AtomicBool = AtomicBool::new(true);
 static TASKBAR_GLASS_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -14882,6 +14885,43 @@ fn resync_registered_hotkeys(hwnd: windows::Win32::Foundation::HWND) {
     }
 }
 
+fn schedule_post_wake_recovery(settle_ms: u64) {
+    let now_ms = current_epoch_ms();
+    island_shell::mark_display_wake_event();
+    TOPOLOGY_SETTLE_UNTIL_MS.store(now_ms.saturating_add(settle_ms), Ordering::Release);
+    POST_WAKE_NEXT_MS.store(now_ms.saturating_add(settle_ms), Ordering::Release);
+    POST_WAKE_RECOVERY_STAGE.store(1, Ordering::Release);
+}
+
+fn reposition_shell_and_notches(h_topo: &tauri::AppHandle) {
+    if let Some(prim) = h_topo
+        .get_webview_window("main")
+        .and_then(|w| w.primary_monitor().ok().flatten())
+    {
+        for slbl in ["dock", "rail", "scene_strip"] {
+            if let Some(sw) = h_topo.get_webview_window(slbl) {
+                position_shell_window(&sw, slbl, &prim);
+            }
+        }
+    }
+    let h_notches = h_topo.clone();
+    tauri::async_runtime::spawn(async move {
+        if ALL_MONITORS_MODE.load(Ordering::Acquire) {
+            let st = h_notches.state::<AppSharedState>();
+            let _ = set_notch_monitors_inner(h_notches.clone(), st, true, None, None).await;
+        } else {
+            let cur_geo = ACTIVE_NOTCHES
+                .lock()
+                .ok()
+                .and_then(|l| l.first().map(|n| n.geo));
+            let tx = cur_geo.map(|g| g.x as i32);
+            let ty = cur_geo.map(|g| g.y as i32);
+            let st = h_notches.state::<AppSharedState>();
+            let _ = set_notch_monitors_inner(h_notches.clone(), st, false, tx, ty).await;
+        }
+    });
+}
+
 fn emit_power_wake_async(reason: &'static str) {
     if let Some((app, _)) = WIN_EVENTS_CTX.get() {
         let app_c = app.clone();
@@ -14890,7 +14930,7 @@ fn emit_power_wake_async(reason: &'static str) {
             island_calendar::spawn_google_calendar_auto_sync(app_c.clone());
             emit_to_allowed_windows(
                 &app_c,
-                &["main", "notch_*"],
+                &["main", "notch_*", "desktop_widgets", "desktop_widgets_*"],
                 "island-power-wake",
                 serde_json::json!({ "reason": reason }),
             );
@@ -14899,16 +14939,25 @@ fn emit_power_wake_async(reason: &'static str) {
 }
 
 fn handle_console_display_power(guid: windows::core::GUID, data: &[u8]) -> bool {
-    if guid!=CONSOLE_DISPLAY_STATE_GUID || data.len()<4 {return false;}
-    let mode=u32::from_le_bytes(data[..4].try_into().unwrap());
-    if mode>2 {return false;}
-    let was_off = DISPLAY_POWER_OFF.swap(mode==0,Ordering::Release);
-    if mode!=0 {
-        TOPOLOGY_DIRTY.store(true,Ordering::Release);
-        TASKBAR_GLASS_DIRTY.store(true,Ordering::Relaxed);
-        TASKBAR_GLASS_SHELL_DIRTY.store(true,Ordering::Relaxed);
+    if guid != CONSOLE_DISPLAY_STATE_GUID || data.len() < 4 {
+        return false;
+    }
+    let mode = u32::from_le_bytes(data[..4].try_into().unwrap());
+    if mode > 2 {
+        return false;
+    }
+    let is_off = mode == 0;
+    let was_off = DISPLAY_POWER_OFF.swap(is_off, Ordering::Release);
+    island_wallpaper::set_display_power_off(is_off);
+    if !is_off {
+        TOPOLOGY_DIRTY.store(true, Ordering::Release);
+        TASKBAR_GLASS_DIRTY.store(true, Ordering::Relaxed);
+        TASKBAR_GLASS_SHELL_DIRTY.store(true, Ordering::Relaxed);
         if is_taskbar_hide_desired() {
             TASKBAR_HIDE_RECONCILE_DIRTY.store(true, Ordering::Relaxed);
+        }
+        if was_off {
+            schedule_post_wake_recovery(700);
         }
         return was_off;
     }
@@ -14950,10 +14999,13 @@ unsafe extern "system" fn win_events_wnd_proc(
             TOPOLOGY_DIRTY.store(true, Ordering::Release);
             TASKBAR_GLASS_DIRTY.store(true, Ordering::Relaxed);
             TASKBAR_GLASS_SHELL_DIRTY.store(true, Ordering::Relaxed);
-            if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED)
-                && is_taskbar_hide_desired()
-            {
-                TASKBAR_HIDE_RECONCILE_DIRTY.store(true, Ordering::Relaxed);
+            if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED) {
+                if !DISPLAY_POWER_OFF.load(Ordering::Acquire) {
+                    schedule_post_wake_recovery(650);
+                }
+                if is_taskbar_hide_desired() {
+                    TASKBAR_HIDE_RECONCILE_DIRTY.store(true, Ordering::Relaxed);
+                }
             }
             LRESULT(0)
         }
@@ -14976,7 +15028,9 @@ unsafe extern "system" fn win_events_wnd_proc(
         }
         WM_POWERBROADCAST => {
             if matches!(wp.0 as u32, PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC) {
-                DISPLAY_POWER_OFF.store(false,Ordering::Release);
+                DISPLAY_POWER_OFF.store(false, Ordering::Release);
+                island_wallpaper::set_display_power_off(false);
+                schedule_post_wake_recovery(800);
                 if is_taskbar_hide_desired() {
                     TASKBAR_HIDE_RECONCILE_DIRTY.store(true, Ordering::Relaxed);
                 }
@@ -15841,10 +15895,21 @@ pub fn run() {
                             break;
                         }
 
-                        let topo_dirty = TOPOLOGY_DIRTY.swap(false, Ordering::AcqRel);
+                        let display_off_now = DISPLAY_POWER_OFF.load(Ordering::Acquire);
+                        let now_epoch_ms = current_epoch_ms();
+                        let settle_until = TOPOLOGY_SETTLE_UNTIL_MS.load(Ordering::Acquire);
+                        let settling_now = settle_until != 0 && now_epoch_ms < settle_until;
+                        let topo_dirty = if !display_off_now && !settling_now {
+                            TOPOLOGY_DIRTY.swap(false, Ordering::AcqRel)
+                        } else {
+                            false
+                        };
                         let mut topo_refreshed = false;
                         let mut topo_changed_for_glass = false;
-                        if topo_dirty || last_topo_check.elapsed() >= Duration::from_secs(15) {
+                        if !display_off_now
+                            && !settling_now
+                            && (topo_dirty || last_topo_check.elapsed() >= Duration::from_secs(15))
+                        {
                             last_topo_check = Instant::now();
                             topo_refreshed = true;
                             let vps_now = collect_all_monitor_viewports(&app_for_thread);
@@ -15897,32 +15962,7 @@ pub fn run() {
                                             emit_theme_sync_events(&h_topo, &topo_dir, &st, true);
                                         }
                                         sync_all_widget_windows(&h_topo);
-                                        if let Some(prim) = h_topo
-                                            .get_webview_window("main")
-                                            .and_then(|w| w.primary_monitor().ok().flatten())
-                                        {
-                                            for slbl in ["dock", "rail", "scene_strip"] {
-                                                if let Some(sw) = h_topo.get_webview_window(slbl) {
-                                                    position_shell_window(&sw, slbl, &prim);
-                                                }
-                                            }
-                                        }
-                                        let h_notches = h_topo.clone();
-                                        tauri::async_runtime::spawn(async move {
-                                            if ALL_MONITORS_MODE.load(Ordering::Acquire) {
-                                                let st = h_notches.state::<AppSharedState>();
-                                                let _ = set_notch_monitors_inner(h_notches.clone(), st, true, None, None).await;
-                                            } else {
-                                                let cur_geo = ACTIVE_NOTCHES
-                                                    .lock()
-                                                    .ok()
-                                                    .and_then(|l| l.first().map(|n| n.geo));
-                                                let tx = cur_geo.map(|g| g.x as i32);
-                                                let ty = cur_geo.map(|g| g.y as i32);
-                                                let st = h_notches.state::<AppSharedState>();
-                                                let _ = set_notch_monitors_inner(h_notches.clone(), st, false, tx, ty).await;
-                                            }
-                                        });
+                                        reposition_shell_and_notches(&h_topo);
                                         emit_to_allowed_windows(
                                             &h_topo,
                                             &["settings", "desktop_widgets", "desktop_widgets_*"],
@@ -15937,6 +15977,80 @@ pub fn run() {
                             // Windows can move/scale a window during sleep without changing monitor identity.
                             // Audit physical bounds even when the topology signature stays the same.
                             repair_widget_window_geometry(&app_for_thread, topo_dirty);
+                        }
+
+                        if !display_off_now {
+                            let wake_stage = POST_WAKE_RECOVERY_STAGE.load(Ordering::Acquire);
+                            if wake_stage > 0 && now_epoch_ms >= POST_WAKE_NEXT_MS.load(Ordering::Acquire) {
+                                if wake_stage == 1 {
+                                    POST_WAKE_NEXT_MS
+                                        .store(now_epoch_ms.saturating_add(1500), Ordering::Release);
+                                    POST_WAKE_RECOVERY_STAGE.store(2, Ordering::Release);
+                                } else {
+                                    POST_WAKE_RECOVERY_STAGE.store(0, Ordering::Release);
+                                }
+                                let h_wake = app_for_thread.clone();
+                                let wake_dir = data_base_dir();
+                                std::thread::Builder::new()
+                                    .name("island-wake-recover".into())
+                                    .spawn(move || {
+                                        if APP_EXITING.load(Ordering::Acquire)
+                                            || DISPLAY_POWER_OFF.load(Ordering::Acquire)
+                                        {
+                                            return;
+                                        }
+                                        let vps_wake = collect_all_monitor_viewports(&h_wake);
+                                        let rect_updates: Vec<(String, i32, i32, u32, u32)> =
+                                            vps_wake
+                                                .iter()
+                                                .map(|vp| {
+                                                    (
+                                                        vp.stable_id(),
+                                                        vp.x,
+                                                        vp.y,
+                                                        vp.phys_w,
+                                                        vp.phys_h,
+                                                    )
+                                                })
+                                                .collect();
+                                        island_wallpaper::update_monitor_rects(&rect_updates);
+                                        island_wallpaper::recover_after_display_wake();
+
+                                        let active_wp_ids: Vec<String> =
+                                            island_wallpaper::get_all_wallpaper_statuses()
+                                                .into_iter()
+                                                .filter(|s| s.active)
+                                                .map(|s| s.monitor_id)
+                                                .collect();
+                                        let needs_wp_reconcile =
+                                            !island_wallpaper::monitor_ids_needing_recovery()
+                                                .is_empty()
+                                                || island_themes::has_inactive_video_monitors(
+                                                    &wake_dir,
+                                                    &active_wp_ids,
+                                                );
+                                        if needs_wp_reconcile && !vps_wake.is_empty() {
+                                            let reconciled =
+                                                WIDGET_FILE_LOCK.lock().ok().and_then(|_guard| {
+                                                    island_themes::reconcile_monitors(
+                                                        &wake_dir, &vps_wake,
+                                                    )
+                                                });
+                                            if let Some(st) = reconciled {
+                                                emit_theme_sync_events(
+                                                    &h_wake, &wake_dir, &st, true,
+                                                );
+                                            }
+                                        }
+
+                                        repair_widget_window_geometry(&h_wake, true);
+                                        reposition_shell_and_notches(&h_wake);
+                                        if is_taskbar_hide_desired() {
+                                            let _ = island_shell::dismiss_explorer_autohide_wake_dialog_if_present();
+                                        }
+                                    })
+                                    .ok();
+                            }
                         }
 
                         let active_notches = ACTIVE_NOTCHES.lock().map(|l| l.clone()).unwrap_or_default();
@@ -16176,13 +16290,15 @@ pub fn run() {
                         }
                         if !DISPLAY_POWER_OFF.load(Ordering::Acquire)
                             && TASKBAR_HIDE_RECONCILE_DIRTY.load(Ordering::Acquire)
-                            && last_tb_hide_reconcile.elapsed() >= Duration::from_millis(350)
+                            && !island_shell::is_display_wake_settling()
+                            && last_tb_hide_reconcile.elapsed() >= Duration::from_millis(1500)
                         {
                             TASKBAR_HIDE_RECONCILE_DIRTY.store(false, Ordering::Release);
                             last_tb_hide_reconcile = Instant::now();
                             if is_taskbar_hide_desired() {
                                 let hide_st =
                                     island_shell::reconcile_taskbar_hidden(&base_dir, "shell_wake");
+                                let _ = island_shell::dismiss_explorer_autohide_wake_dialog_if_present();
                                 post_sync_tb_hook();
                                 if hide_st.status == "conflict" {
                                     TASKBAR_DESIRED_MODE.store(0, Ordering::Relaxed);
@@ -16957,13 +17073,48 @@ mod island_tests {
 
     #[test]
     fn display_power_notification_handles_off_on_dim_and_ignores_other_settings() {
-        let original=DISPLAY_POWER_OFF.load(Ordering::Acquire);
-        handle_console_display_power(CONSOLE_DISPLAY_STATE_GUID,&0u32.to_le_bytes());assert!(DISPLAY_POWER_OFF.load(Ordering::Acquire));
-        for mode in [1u32,2] {handle_console_display_power(CONSOLE_DISPLAY_STATE_GUID,&mode.to_le_bytes());assert!(!DISPLAY_POWER_OFF.load(Ordering::Acquire));}
-        handle_console_display_power(CONSOLE_DISPLAY_STATE_GUID,&[0]);assert!(!DISPLAY_POWER_OFF.load(Ordering::Acquire));
-        handle_console_display_power(windows::core::GUID::zeroed(),&0u32.to_le_bytes());assert!(!DISPLAY_POWER_OFF.load(Ordering::Acquire));
-        handle_console_display_power(CONSOLE_DISPLAY_STATE_GUID,&3u32.to_le_bytes());assert!(!DISPLAY_POWER_OFF.load(Ordering::Acquire));
-        DISPLAY_POWER_OFF.store(original,Ordering::Release);
+        struct ResetPowerState {
+            off: bool,
+            stage: u8,
+            next_ms: u64,
+            settle_ms: u64,
+        }
+        impl Drop for ResetPowerState {
+            fn drop(&mut self) {
+                DISPLAY_POWER_OFF.store(self.off, Ordering::Release);
+                island_wallpaper::set_display_power_off(self.off);
+                island_shell::reset_display_wake_event_for_test();
+                POST_WAKE_RECOVERY_STAGE.store(self.stage, Ordering::Release);
+                POST_WAKE_NEXT_MS.store(self.next_ms, Ordering::Release);
+                TOPOLOGY_SETTLE_UNTIL_MS.store(self.settle_ms, Ordering::Release);
+            }
+        }
+        let original = DISPLAY_POWER_OFF.load(Ordering::Acquire);
+        let _reset = ResetPowerState {
+            off: original,
+            stage: POST_WAKE_RECOVERY_STAGE.load(Ordering::Acquire),
+            next_ms: POST_WAKE_NEXT_MS.load(Ordering::Acquire),
+            settle_ms: TOPOLOGY_SETTLE_UNTIL_MS.load(Ordering::Acquire),
+        };
+        POST_WAKE_RECOVERY_STAGE.store(0, Ordering::Release);
+
+        assert!(!handle_console_display_power(CONSOLE_DISPLAY_STATE_GUID, &0u32.to_le_bytes()));
+        assert!(DISPLAY_POWER_OFF.load(Ordering::Acquire));
+
+        assert!(handle_console_display_power(CONSOLE_DISPLAY_STATE_GUID, &1u32.to_le_bytes()));
+        assert!(!DISPLAY_POWER_OFF.load(Ordering::Acquire));
+        assert_eq!(POST_WAKE_RECOVERY_STAGE.load(Ordering::Acquire), 1);
+
+        for mode in [1u32, 2] {
+            handle_console_display_power(CONSOLE_DISPLAY_STATE_GUID, &mode.to_le_bytes());
+            assert!(!DISPLAY_POWER_OFF.load(Ordering::Acquire));
+        }
+        handle_console_display_power(CONSOLE_DISPLAY_STATE_GUID, &[0]);
+        assert!(!DISPLAY_POWER_OFF.load(Ordering::Acquire));
+        handle_console_display_power(windows::core::GUID::zeroed(), &0u32.to_le_bytes());
+        assert!(!DISPLAY_POWER_OFF.load(Ordering::Acquire));
+        handle_console_display_power(CONSOLE_DISPLAY_STATE_GUID, &3u32.to_le_bytes());
+        assert!(!DISPLAY_POWER_OFF.load(Ordering::Acquire));
     }
 
     #[test]
