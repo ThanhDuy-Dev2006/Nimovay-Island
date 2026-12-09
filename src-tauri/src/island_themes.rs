@@ -3528,6 +3528,26 @@ pub fn reconcile_monitors(
     reconcile_monitors_with_backend(data_dir, all_monitors, &RealWallpaperBackend)
 }
 
+pub fn has_inactive_video_monitors(data_dir: &Path, active_ids: &[String]) -> bool {
+    let state_path = data_dir.join("theme_state.json");
+    if !state_path.is_file() {
+        return false;
+    }
+    let state = load_active_theme_state(data_dir);
+    let active_set: BTreeSet<&str> = active_ids.iter().map(|s| s.trim()).collect();
+    state.monitors.iter().any(|(mid, m)| {
+        m.connected
+            && m.mode == "video"
+            && (m
+                .custom_bg_path
+                .as_ref()
+                .map(|p| !p.trim().is_empty())
+                .unwrap_or(false)
+                || !m.wallpaper_status.source_path.trim().is_empty())
+            && !active_set.contains(mid.as_str())
+    })
+}
+
 pub fn restore_theme_on_startup_with_backend<B: WallpaperBackend>(
     data_dir: &Path,
     all_monitors: &[MonitorViewport],
