@@ -259,12 +259,20 @@ struct WallpaperEngineHandle {
 }
 
 static WALLPAPER_APP_EXITING: AtomicBool = AtomicBool::new(false);
+static DISPLAY_POWER_OFF: AtomicBool = AtomicBool::new(false);
 static WALLPAPER_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
 static WALLPAPER_ENGINES: Mutex<Option<HashMap<String, WallpaperEngineHandle>>> = Mutex::new(None);
 static WALLPAPER_STATUSES: Mutex<Option<HashMap<String, VideoWallpaperStatus>>> = Mutex::new(None);
 static FULLSCREEN_MONITOR_IDS: Mutex<Option<BTreeSet<String>>> = Mutex::new(None);
 static FULLSCREEN_PAUSE_ALL: AtomicBool = AtomicBool::new(false);
 static VIDEO_METADATA_CACHE: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(None);
+
+const MAX_CONSECUTIVE_TRANSFER_ERRORS: u32 = 8;
+const DXGI_STATUS_OCCLUDED_HR: HRESULT = HRESULT(0x087A0001u32 as i32);
+
+pub fn should_abort_transfer_loop(device_removed: bool, consecutive_errors: u32) -> bool {
+    device_removed || consecutive_errors >= MAX_CONSECUTIVE_TRANSFER_ERRORS
+}
 
 pub fn set_app_exiting(exiting: bool) {
     WALLPAPER_APP_EXITING.store(exiting, Ordering::SeqCst);
@@ -278,6 +286,83 @@ pub fn set_app_exiting(exiting: bool) {
             }
         }
     }
+}
+
+pub fn set_display_power_off(off: bool) {
+    let prev = DISPLAY_POWER_OFF.swap(off, Ordering::Release);
+    if prev != off {
+        let wake_list: Vec<Arc<(Mutex<u64>, Condvar)>> = if let Ok(guard) = WALLPAPER_ENGINES.lock() {
+            guard
+                .as_ref()
+                .map(|map| map.values().map(|h| Arc::clone(&h.wake_cv)).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for cv in wake_list {
+            notify_engine_wake(&cv);
+        }
+    }
+
+    if let Ok(mut st_guard) = WALLPAPER_STATUSES.lock() {
+        if let Some(ref mut map) = *st_guard {
+            for st in map.values_mut() {
+                if st.active {
+                    if off {
+                        st.playing = false;
+                        if st.paused_reason.is_empty() {
+                            st.paused_reason = "display_off".to_string();
+                        }
+                    } else if st.paused_reason == "display_off" {
+                        st.playing = true;
+                        st.paused_reason.clear();
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn recover_after_display_wake() {
+    let targets: Vec<(isize, Arc<(Mutex<u64>, Condvar)>)> = if let Ok(guard) = WALLPAPER_ENGINES.lock() {
+        guard
+            .as_ref()
+            .map(|map| {
+                map.values()
+                    .map(|h| (h.hwnd_raw.load(Ordering::Acquire), Arc::clone(&h.wake_cv)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    for (raw, cv) in targets {
+        notify_engine_wake(&cv);
+        if raw != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(raw as *mut c_void)),
+                    WM_ISLAND_RECT_UPDATE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+}
+
+pub fn monitor_ids_needing_recovery() -> Vec<String> {
+    if let Ok(guard) = WALLPAPER_STATUSES.lock() {
+        if let Some(ref map) = *guard {
+            return map
+                .iter()
+                .filter(|(_, st)| !st.active || st.fallback_error.is_some())
+                .map(|(id, _)| id.clone())
+                .collect();
+        }
+    }
+    Vec::new()
 }
 
 fn notify_engine_wake(pair: &(Mutex<u64>, Condvar)) {
@@ -1769,6 +1854,7 @@ fn run_shared_decoder_loop(core: &Arc<SharedDecoderCore>, setup: MfMediaEngineSe
     let mut published_idx: usize = 0;
     let mut loop_count: u64 = 0;
     let mut frames_decoded: u64 = 0;
+    let mut consecutive_transfer_errors: u32 = 0;
     let (tex_w, tex_h) = core.native_size;
     let native_dst = RECT {
         left: 0,
@@ -1860,13 +1946,24 @@ fn run_shared_decoder_loop(core: &Arc<SharedDecoderCore>, setup: MfMediaEngineSe
                         })
                     };
                     if let Err(err) = transfer_res {
-                        if unsafe { core.shared_device.device.GetDeviceRemovedReason() }.is_err() {
-                            let mut st = core.state.lock().unwrap_or_else(|e| e.into_inner());
-                            st.fatal_error = Some(err);
+                        consecutive_transfer_errors = consecutive_transfer_errors.saturating_add(1);
+                        let device_removed =
+                            unsafe { core.shared_device.device.GetDeviceRemovedReason() }.is_err();
+                        if should_abort_transfer_loop(device_removed, consecutive_transfer_errors) {
+                            {
+                                let mut st = core.state.lock().unwrap_or_else(|e| e.into_inner());
+                                st.fatal_error = Some(err);
+                            }
                             core.cv.notify_all();
+                            if let Ok(mut reg) = SHARED_DECODERS.lock() {
+                                if let Some(map) = reg.as_mut() {
+                                    map.remove(&core.key);
+                                }
+                            }
                             break;
                         }
                     } else {
+                        consecutive_transfer_errors = 0;
                         let now = Instant::now();
                         if let Some(prev_t) = last_decode_at {
                             let dt = (now - prev_t).as_secs_f64() * 1000.0;
@@ -2308,6 +2405,7 @@ unsafe extern "system" fn wallpaper_wnd_proc(
                 return LRESULT(1);
             }
             WM_DISPLAYCHANGE | WM_ISLAND_RECT_UPDATE => {
+                st.needs_reattach.store(true, Ordering::Release);
                 st.needs_resize.store(true, Ordering::Release);
                 return LRESULT(0);
             }
@@ -2518,6 +2616,8 @@ fn compute_pause_reason(
         "session_locked"
     } else if wnd_state.power_suspended.load(Ordering::Acquire) {
         "power_suspended"
+    } else if DISPLAY_POWER_OFF.load(Ordering::Acquire) {
+        "display_off"
     } else if pause_on_battery && on_battery {
         "battery_saver"
     } else {
@@ -2713,6 +2813,8 @@ fn run_standalone_video_loop(
     let mut on_battery = check_battery_or_saver();
     let mut last_power_check = Instant::now();
     let mut last_pts: Option<i64> = None;
+    let mut consecutive_transfer_errors: u32 = 0;
+    let mut force_reblit = false;
 
     while !stop_flag.load(Ordering::Acquire) {
         pump_win32_messages();
@@ -2722,6 +2824,9 @@ fn run_standalone_video_loop(
         }
 
         if wnd_state.needs_resize.swap(false, Ordering::AcqRel) {
+            if unsafe { setup.d3d_dev.GetDeviceRemovedReason() }.is_err() {
+                return Err("D3D11 device removed after display wake".to_string());
+            }
             let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
             let mut mi = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -2734,13 +2839,15 @@ fn run_standalone_video_loop(
                 *cur_h = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1) as u32;
                 let _ = attach_behind_desktop_icons(hwnd, *cur_x, *cur_y, *cur_w, *cur_h);
                 unsafe {
-                    let _ = swap_chain.ResizeBuffers(
-                        2,
-                        *cur_w,
-                        *cur_h,
-                        DXGI_FORMAT_B8G8R8A8_UNORM,
-                        DXGI_SWAP_CHAIN_FLAG(0),
-                    );
+                    swap_chain
+                        .ResizeBuffers(
+                            2,
+                            *cur_w,
+                            *cur_h,
+                            DXGI_FORMAT_B8G8R8A8_UNORM,
+                            DXGI_SWAP_CHAIN_FLAG(0),
+                        )
+                        .map_err(|e| format!("IDXGISwapChain1::ResizeBuffers failed: {}", e))?;
                 }
                 decoder_info = format!(
                     "MediaFoundation+D3D11 [standalone] (FL 0x{:X}, {}x{} -> {}x{}, {})",
@@ -2751,6 +2858,7 @@ fn run_standalone_video_loop(
                     *cur_h,
                     fit_mode.as_str()
                 );
+                force_reblit = true;
             }
         }
 
@@ -2799,13 +2907,15 @@ fn run_standalone_video_loop(
         let has_video = unsafe { setup.engine.HasVideo().as_bool() };
         if has_video {
             if let Ok(pts) = unsafe { setup.engine.OnVideoStreamTick() } {
-                if pts >= 0 && last_pts != Some(pts) {
+                if (pts >= 0 && last_pts != Some(pts)) || (force_reblit && last_pts.is_some()) {
                     if let Some(prev_pts) = last_pts {
-                        if prev_pts > 1_000_000 && pts + 1_000_000 < prev_pts {
+                        if pts >= 0 && prev_pts > 1_000_000 && pts + 1_000_000 < prev_pts {
                             tracker.loop_count = tracker.loop_count.saturating_add(1);
                         }
                     }
-                    last_pts = Some(pts);
+                    if pts >= 0 {
+                        last_pts = Some(pts);
+                    }
                     if vid_w == 0 || vid_h == 0 {
                         let _ = unsafe {
                             setup.engine.GetNativeVideoSize(Some(&mut vid_w), Some(&mut vid_h))
@@ -2821,22 +2931,40 @@ fn run_standalone_video_loop(
                             rgbRed: 0,
                             rgbAlpha: 255,
                         };
-                        let xfer_ok = shared_dev.with_context(|_, _| unsafe {
+                        let xfer_res = shared_dev.with_context(|_, _| unsafe {
                             setup
                                 .engine
                                 .TransferVideoFrame(&tex, src_ptr, &dst, Some(&border_black))
-                                .is_ok()
+                                .map_err(|e| format!("TransferVideoFrame failed: {}", e))
                         });
                         drop(tex);
-                        if xfer_ok {
-                            unsafe {
-                                swap_chain
-                                    .Present(1, DXGI_PRESENT(0))
-                                    .ok()
-                                    .map_err(|e| format!("Không thể hiển thị khung hình nền: {}", e))?;
+                        match xfer_res {
+                            Ok(()) => {
+                                consecutive_transfer_errors = 0;
+                                let present_hr = unsafe { swap_chain.Present(1, DXGI_PRESENT(0)) };
+                                if present_hr == DXGI_STATUS_OCCLUDED_HR {
+                                    force_reblit = true;
+                                } else {
+                                    present_hr
+                                        .ok()
+                                        .map_err(|e| format!("Không thể hiển thị khung hình nền: {}", e))?;
+                                    force_reblit = false;
+                                    tracker.record_present(&decoder_info);
+                                    presented_frame = true;
+                                }
                             }
-                            tracker.record_present(&decoder_info);
-                            presented_frame = true;
+                            Err(err) => {
+                                consecutive_transfer_errors =
+                                    consecutive_transfer_errors.saturating_add(1);
+                                let device_removed =
+                                    unsafe { setup.d3d_dev.GetDeviceRemovedReason() }.is_err();
+                                if should_abort_transfer_loop(
+                                    device_removed,
+                                    consecutive_transfer_errors,
+                                ) {
+                                    return Err(err);
+                                }
+                            }
                         }
                     }
                 }
@@ -3039,6 +3167,9 @@ fn run_video_wallpaper_worker(
 
             let pending_rect = target_rect.lock().ok().and_then(|mut g| g.take());
             if wnd_state.needs_resize.swap(false, Ordering::AcqRel) || pending_rect.is_some() {
+                if unsafe { decoder.shared_device().device.GetDeviceRemovedReason() }.is_err() {
+                    return Err("D3D11 device removed after display wake".to_string());
+                }
                 let next_rect = if let Some((nx, ny, nw, nh)) = pending_rect {
                     Some((nx, ny, nw.max(1), nh.max(1)))
                 } else {
@@ -3180,16 +3311,18 @@ fn run_video_wallpaper_worker(
                     })?;
                 }
 
-                unsafe {
-                    swap_chain
-                        .Present(1, DXGI_PRESENT(0))
+                let present_hr = unsafe { swap_chain.Present(1, DXGI_PRESENT(0)) };
+                if present_hr == DXGI_STATUS_OCCLUDED_HR {
+                    force_reblit = true;
+                } else {
+                    present_hr
                         .ok()
                         .map_err(|e| format!("Không thể hiển thị khung hình nền: {}", e))?;
+                    last_seq = cur_seq;
+                    force_reblit = false;
+                    tracker.loop_count = cur_loop_count;
+                    tracker.record_present(&decoder_info);
                 }
-                last_seq = cur_seq;
-                force_reblit = false;
-                tracker.loop_count = cur_loop_count;
-                tracker.record_present(&decoder_info);
             }
 
             if !tracker.startup_confirmed && Instant::now() >= first_frame_deadline {
@@ -4306,6 +4439,46 @@ mod tests {
         assert_eq!(style & WS_POPUP.0, 0);
         assert_ne!(style & WS_CHILD.0, 0);
         assert_ne!(style & 0x10000000, 0);
+    }
+
+    #[test]
+    fn wallpaper_display_off_pauses_and_resumes_cleanly() {
+        struct ResetDisplayOff(bool);
+        impl Drop for ResetDisplayOff {
+            fn drop(&mut self) {
+                set_display_power_off(self.0);
+            }
+        }
+        let orig = DISPLAY_POWER_OFF.load(Ordering::Acquire);
+        let _reset = ResetDisplayOff(orig);
+
+        let fs = AtomicBool::new(false);
+        let wnd = HostWndState {
+            session_locked: AtomicBool::new(false),
+            power_suspended: AtomicBool::new(false),
+            power_dirty: AtomicBool::new(false),
+            needs_resize: AtomicBool::new(false),
+            needs_reattach: AtomicBool::new(false),
+            taskbar_created_msg: 0,
+        };
+
+        set_display_power_off(false);
+        assert_eq!(compute_pause_reason(&fs, &wnd, false, false), "");
+
+        set_display_power_off(true);
+        assert_eq!(compute_pause_reason(&fs, &wnd, false, false), "display_off");
+
+        set_display_power_off(false);
+        assert_eq!(compute_pause_reason(&fs, &wnd, false, false), "");
+    }
+
+    #[test]
+    fn transfer_loop_aborts_on_device_removed_or_error_threshold() {
+        assert!(!should_abort_transfer_loop(false, 0));
+        assert!(!should_abort_transfer_loop(false, MAX_CONSECUTIVE_TRANSFER_ERRORS - 1));
+        assert!(should_abort_transfer_loop(false, MAX_CONSECUTIVE_TRANSFER_ERRORS));
+        assert!(should_abort_transfer_loop(true, 1));
+        assert!(should_abort_transfer_loop(true, 0));
     }
 
     #[test]
