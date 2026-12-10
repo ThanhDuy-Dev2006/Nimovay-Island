@@ -24,11 +24,12 @@ function openMusicSettings(tab=musicSettingsTab){
 window.closeMusicSettings=()=>{musicSettings.hidden=true;document.body.classList.remove('music-settings-open');$('navAudio').classList.remove('active');};
 async function commitMusicEq(enabled,gains){
   if(musicSettingsBusy)return;musicSettingsBusy=true;
+  const focusedPreset=document.activeElement?.closest?.('#msPanel [data-eq-preset]')?.dataset?.eqPreset||null;
   try{const result=await invoke('music_set_eq',{enabled,gains});if(!result)throw new Error('Chưa lưu được Equalizer.');acceptState(result);}
   catch(error){toast(String(error));}
-  finally{musicSettingsBusy=false;if(!musicSettings.hidden&&musicSettingsTab==='equalizer')renderMusicSettings();if(!$('quickAudio').hidden)renderQuickAudio();}
+  finally{musicSettingsBusy=false;if(!musicSettings.hidden&&(musicSettingsTab==='equalizer'||musicSettingsTab==='audio')){renderMusicSettings();if(focusedPreset)$('msPanel')?.querySelector(`[data-eq-preset="${focusedPreset}"]`)?.focus();}if(!$('quickAudio').hidden)renderQuickAudio();}
 }
-function presetButtons(host,onChoose,gains){for(const [key,label] of Object.entries(musicEqLabels)){const b=button(label,null,()=>onChoose(key),'ms-chip');b.setAttribute('aria-pressed',String(musicEqPresets[key].every((v,i)=>v===gains[i])));host.append(b);}}
+function presetButtons(host,onChoose,gains){for(const [key,label] of Object.entries(musicEqLabels)){const b=button(label,null,()=>onChoose(key),'ms-chip');b.dataset.eqPreset=key;b.setAttribute('aria-pressed',String(musicEqPresets[key].every((v,i)=>Math.abs(v-Number(gains[i]))<0.05)));host.append(b);}}
 function drawEqCurve(gains){const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox','0 0 630 90');svg.setAttribute('preserveAspectRatio','none');svg.setAttribute('aria-label','Đường cong Equalizer, từ âm trầm đến âm cao');svg.setAttribute('role','img');for(const y of [15,45,75]){const line=document.createElementNS(svg.namespaceURI,'path');line.setAttribute('d',`M0 ${y}H630`);line.setAttribute('class','eq-grid');svg.append(line);}const points=gains.map((v,i)=>[15+i*600/9,45-v*2.5]);const path=document.createElementNS(svg.namespaceURI,'path');path.setAttribute('d',points.map(([x,y],i)=>`${i?'L':'M'}${x},${y}`).join(' '));path.setAttribute('class','eq-curve');svg.append(path);points.forEach(([x,y])=>{const dot=document.createElementNS(svg.namespaceURI,'circle');dot.setAttribute('cx',x);dot.setAttribute('cy',y);dot.setAttribute('r','3');svg.append(dot);});return svg;}
 function renderMusicSettings(){
   const host=$('msPanel');host.replaceChildren();
@@ -67,7 +68,14 @@ function renderMusicSettings(){
   }else if(musicSettingsTab==='storage'){
     const card=musicCard('Bộ nhớ đệm nhạc','Dọn các tệp nhạc đã lưu tạm trên đĩa. Bài đang phát được giữ để tránh gián đoạn.');const clean=button('Dọn bộ nhớ đệm','trash',async()=>{clean.disabled=true;try{await action('clear_cache');toast('Đã dọn bộ nhớ đệm nhạc');}catch{}finally{clean.disabled=false;}},'secondary');card.append(clean);host.append(card);
   }else if(musicSettingsTab==='account'){
-    const card=musicCard(state.user?.username?`Xin chào, ${state.user.username}`:'Tài khoản âm nhạc','Đồng bộ các bài đã thích và playlist từ tài khoản nhạc của bạn.');card.append(button(state.user?'Quản lý kết nối':'Kết nối tài khoản nhạc','user',openAccount,'primary'));host.append(card);
+    const hasAnyAccount=!!(state.user||state.ytm_user);
+    const parts=[];
+    if(state.user?.username)parts.push(`SoundCloud: ${state.user.username}`);
+    if(state.ytm_user?.name)parts.push(`YouTube Music: ${state.ytm_user.name}`);
+    const title=parts.length?parts.join(' · '):'Tài khoản âm nhạc';
+    const card=musicCard(title,'Đồng bộ bài đã thích và playlist trực tiếp từ SoundCloud hoặc YouTube Music.');
+    card.append(button(hasAnyAccount?'Quản lý kết nối':'Kết nối tài khoản nhạc','user',openAccount,'primary'));
+    host.append(card);
   }else{
     const card=musicCard('Nimovay','Người bạn đồng hành thông minh, mang sức sống đến Windows với AI, tiện ích tương tác, thú cưng ảo và khả năng cá nhân hóa.');const logo=element('img','ms-logo');logo.src='assets/island-logo.png';logo.alt='Nimovay';card.prepend(logo);card.append(button('Giấy phép & ghi công','external',()=>$('licenses').click(),'secondary'));host.append(card);
   }
@@ -127,7 +135,7 @@ window.openMusicArtist=async id=>{
 };
 let musicEqSignature='',musicAccountSignature='';
 window.syncMusicSettings=()=>{
-  const eq=JSON.stringify([state.eq_enabled,state.eq_gains]),account=JSON.stringify(state.user);
-  if(eq!==musicEqSignature){musicEqSignature=eq;if(!musicSettingsBusy){if(!musicSettings.hidden&&musicSettingsTab==='equalizer'&&!$('msPanel').contains(document.activeElement))renderMusicSettings();if(!quickAudio.hidden)renderQuickAudio();}}
+  const eq=JSON.stringify([state.eq_enabled,state.eq_gains]),account=JSON.stringify([state.user,state.ytm_user]);
+  if(eq!==musicEqSignature){musicEqSignature=eq;if(!musicSettingsBusy){if(!musicSettings.hidden&&(musicSettingsTab==='equalizer'||musicSettingsTab==='audio')&&!$('msPanel').contains(document.activeElement))renderMusicSettings();if(!quickAudio.hidden)renderQuickAudio();}}
   if(account!==musicAccountSignature){musicAccountSignature=account;if(!musicSettings.hidden&&musicSettingsTab==='account')renderMusicSettings();}
 };

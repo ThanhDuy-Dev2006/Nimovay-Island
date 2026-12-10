@@ -277,7 +277,7 @@ impl SoundCloudClient {
             let path = format!("/me/followings/soundcloud%3Ausers%3A{target_user_id}");
             return self.scnative_send_empty(method, &path).await;
         }
-        Err("Sign in required to follow creators".to_string())
+        Err("Hãy kết nối SoundCloud để theo dõi nghệ sĩ".to_string())
     }
 }
 

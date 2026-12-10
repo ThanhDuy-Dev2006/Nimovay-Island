@@ -14,6 +14,7 @@ use rodio::mixer::Mixer;
 use rodio::stream::{DeviceSinkBuilder, MixerDeviceSink};
 use rodio::Player;
 
+use crate::island_ytm::YtmClient;
 use crate::motly::api::SoundCloudClient;
 use crate::motly::audio::cache::{
     get_live, is_stream_waiting, register_live, AudioCache, DiskStreamSink, GrowingReader,
@@ -59,6 +60,8 @@ pub struct PlayTrackRequest {
     pub duration_hint_ms: u64,
     pub prefer_hq: bool,
     pub cache_limit_mb: u64,
+    pub ytm_video_id: Option<String>,
+    pub ytm_client: Option<Arc<YtmClient>>,
 }
 
 #[derive(Clone)]
@@ -71,6 +74,8 @@ struct ActiveSource {
     prefer_hq: bool,
     cache_limit_mb: u64,
     client: Option<SoundCloudClient>,
+    ytm_video_id: Option<String>,
+    ytm_client: Option<Arc<YtmClient>>,
     live: Option<Arc<LiveDownload>>,
 }
 
@@ -978,6 +983,8 @@ impl AudioEngine {
             eng.wake_watcher();
             eng.stream_from_offset_pipeline(
                 client,
+                src_snapshot.ytm_client.clone(),
+                src_snapshot.ytm_video_id.clone(),
                 src_snapshot.track_id,
                 resume_pos,
                 src_snapshot.duration_secs,
@@ -1042,6 +1049,8 @@ impl AudioEngine {
         self.rt.spawn(async move {
             eng.stream_from_offset_pipeline(
                 client,
+                src_snapshot.ytm_client.clone(),
+                src_snapshot.ytm_video_id.clone(),
                 src_snapshot.track_id,
                 resume_pos,
                 src_snapshot.duration_secs,
@@ -1197,6 +1206,8 @@ impl AudioEngine {
                                     prefer_hq: req.prefer_hq,
                                     cache_limit_mb: req.cache_limit_mb,
                                     client: Some(client),
+                                    ytm_video_id: req.ytm_video_id.clone(),
+                                    ytm_client: req.ytm_client.clone(),
                                     live: None,
                                 },
                                 0.0,
@@ -1219,6 +1230,8 @@ impl AudioEngine {
             engine
                 .stream_from_offset_pipeline(
                     client,
+                    req.ytm_client,
+                    req.ytm_video_id,
                     req.track_id,
                     0.0,
                     fallback_duration,
@@ -1287,10 +1300,26 @@ impl AudioEngine {
             }
 
             // Path A: Full file cached on disk -> seek pre-append on blocking pool (never Player::try_seek!).
-            let resolved_cache = src
+            let mut resolved_cache = src
                 .cached_path
                 .clone()
                 .or_else(|| engine.cache.resolve_valid_cached(src.track_id));
+            if resolved_cache.is_none() && src.ytm_video_id.is_some() {
+                let wait_until = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < wait_until {
+                    if engine.seek_gen.load(Ordering::Acquire) != sgen {
+                        return;
+                    }
+                    if let Some(p) = engine.cache.resolve_valid_cached(src.track_id) {
+                        resolved_cache = Some(p);
+                        break;
+                    }
+                    if get_live(src.track_id).is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                }
+            }
             if let Some(path) = resolved_cache {
                 let eng = engine.clone();
                 let path_c = path.clone();
@@ -1323,6 +1352,8 @@ impl AudioEngine {
                             prefer_hq: src.prefer_hq,
                             cache_limit_mb: src.cache_limit_mb,
                             client: Some(client),
+                            ytm_video_id: src.ytm_video_id.clone(),
+                            ytm_client: src.ytm_client.clone(),
                             live: None,
                         },
                         applied_seek,
@@ -1350,6 +1381,8 @@ impl AudioEngine {
             engine
                 .stream_from_offset_pipeline(
                     client,
+                    src.ytm_client.clone(),
+                    src.ytm_video_id.clone(),
                     src.track_id,
                     clamped,
                     src.duration_secs,
@@ -1374,6 +1407,8 @@ impl AudioEngine {
     async fn stream_from_offset_pipeline(
         &self,
         client: SoundCloudClient,
+        ytm_client: Option<Arc<YtmClient>>,
+        ytm_video_id: Option<String>,
         track_id: u64,
         start_offset_secs: f64,
         fallback_duration: f64,
@@ -1383,7 +1418,8 @@ impl AudioEngine {
         generation: u64,
     ) {
         let seeking_mid = start_offset_secs > 0.5;
-        let part_path = if seeking_mid {
+        let is_ytm = ytm_video_id.is_some();
+        let part_path = if seeking_mid && !is_ytm {
             self.cache.seek_part_path(track_id, generation)
         } else {
             self.cache.part_path(track_id, generation)
@@ -1405,19 +1441,27 @@ impl AudioEngine {
         };
 
         let dl_client = client.clone();
+        let dl_ytm_client = ytm_client.clone();
+        let dl_ytm_vid = ytm_video_id.clone();
         let dl_sink = sink.clone();
         let dl_final = final_path.clone();
         let dl_part = part_path.clone();
         let dl_task = tokio::spawn(async move {
-            let res = dl_client
-                .stream_track_from_offset(
-                    track_id,
-                    prefer_hq,
-                    start_offset_secs,
-                    fallback_duration,
-                    dl_sink.as_ref(),
-                )
-                .await;
+            let res = match (dl_ytm_vid, dl_ytm_client) {
+                (Some(vid), Some(yc)) => yc.stream_to_sink(&vid, dl_sink.as_ref()).await,
+                (Some(_), None) => Err("Thiếu bộ tải YouTube Music".to_string()),
+                _ => {
+                    dl_client
+                        .stream_track_from_offset(
+                            track_id,
+                            prefer_hq,
+                            start_offset_secs,
+                            fallback_duration,
+                            dl_sink.as_ref(),
+                        )
+                        .await
+                }
+            };
             match res {
                 Ok(outcome) => {
                     live_guard.complete();
@@ -1441,8 +1485,11 @@ impl AudioEngine {
         };
 
         let mut stream_started = false;
+        let allow_early_probe = !(is_ytm && seeking_mid);
         let load_started = Instant::now();
-        let mut active_quality = if prefer_hq {
+        let mut active_quality = if is_ytm {
+            StreamQuality::Hq160
+        } else if prefer_hq {
             StreamQuality::Hq256
         } else {
             StreamQuality::Standard
@@ -1470,6 +1517,7 @@ impl AudioEngine {
                 return;
             }
 
+            if allow_early_probe {
             if let Some(live) = get_live(track_id) {
                 if Arc::ptr_eq(&live, &live_ref) {
                     let written = live.written();
@@ -1554,6 +1602,8 @@ impl AudioEngine {
                                         prefer_hq,
                                         cache_limit_mb,
                                         client: Some(client.clone()),
+                                        ytm_video_id: ytm_video_id.clone(),
+                                        ytm_client: ytm_client.clone(),
                                         live: Some(live_ref.clone()),
                                     },
                                     origin_secs,
@@ -1573,6 +1623,7 @@ impl AudioEngine {
                         }
                     }
                 }
+            }
             }
 
             if dl_task.is_finished() {
@@ -1686,6 +1737,8 @@ impl AudioEngine {
                                     prefer_hq,
                                     cache_limit_mb,
                                     client: Some(client),
+                                    ytm_video_id,
+                                    ytm_client,
                                     live: None,
                                 },
                                 origin,
@@ -1921,7 +1974,7 @@ mod tests {
             rt.handle().clone(), temp.clone(), 0.0, 1.0, None,
             Arc::new(EqParams::default()), tx, Arc::new(AtomicBool::new(false)), Arc::new(|| {}),
         );
-        let request = |track_id| PlayTrackRequest { track_id, duration_hint_ms: 8000, prefer_hq: false, cache_limit_mb: 16 };
+        let request = |track_id| PlayTrackRequest { track_id, duration_hint_ms: 8000, prefer_hq: false, cache_limit_mb: 16, ytm_video_id: None, ytm_client: None };
         let first = engine.play_track(client.clone(), request(801));
         let wait_ready = |generation| {
             let deadline = Instant::now() + Duration::from_secs(8);
@@ -2010,6 +2063,8 @@ mod tests {
                 duration_hint_ms: 4000,
                 prefer_hq: false,
                 cache_limit_mb: 16,
+                ytm_video_id: None,
+                ytm_client: None,
             },
         );
         let play_deadline = Instant::now() + Duration::from_secs(5);

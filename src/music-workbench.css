@@ -4,7 +4,7 @@
 .brand-sub { display:none; }
 .app { grid-template-columns:204px minmax(0,1fr); }
 .sidebar { padding:18px 10px 12px; }
-.sidebar,.workspace { border-radius:16px; }
+.sidebar,.workspace { border-radius:20px; }
 .nav-item { min-height:38px;font-size:11px; }
 .collection-art { aspect-ratio:1;display:block;position:relative; }
 .collection-art .track-art { width:100%;height:100%; }
@@ -72,7 +72,7 @@ body.music-settings-open #content>:not(#musicSettings) { display:none!important;
 .ms-preview { display:grid;grid-template-columns:46px 1fr;gap:3px 14px;align-items:center;background:var(--raised);border:1px solid var(--line);border-radius:10px;padding:14px;margin-top:26px; }
 .ms-preview>.track-art { grid-row:span 2;width:46px;height:46px; }.ms-preview>span { color:var(--dim);font-size:11px; }
 .ms-logo { width:54px;height:54px;object-fit:contain;margin-bottom:20px; }
-.quick-audio { position:absolute;right:24px;bottom:100px;width:320px;max-width:calc(100vw - 32px);z-index:22;padding:18px;border:1px solid var(--line);border-radius:16px;background:var(--surface);box-shadow:0 16px 48px #0006;opacity:0;transform:translateY(8px) scale(.96);transition:opacity 180ms cubic-bezier(.22,1,.36,1), transform 180ms cubic-bezier(.22,1,.36,1); }
+.quick-audio { position:absolute;right:24px;bottom:100px;width:320px;max-width:calc(100vw - 32px);z-index:22;padding:18px;border:1px solid var(--glass-border,var(--line));border-radius:20px;background:color-mix(in srgb,var(--surface) 84%,transparent);backdrop-filter:blur(28px) saturate(1.4);box-shadow:var(--glass-highlight,none),0 18px 48px #0006;opacity:0;transform:translateY(8px) scale(.96);transition:opacity 180ms cubic-bezier(.22,1,.36,1), transform 180ms cubic-bezier(.22,1,.36,1); }
 .quick-audio.is-open { opacity:1;transform:translateY(0) scale(1); }
 .qa-header { display:flex;align-items:center;justify-content:space-between;margin-bottom:8px; }.qa-header h2 { font-size:14px;margin:0; }.qa-header .icon-button { width:34px;height:34px;border-radius:999px; }
 .quick-audio .qa-volume { margin:14px 0;font-size:11px; }.quick-audio .qa-volume input[type=range] { width:46%; }

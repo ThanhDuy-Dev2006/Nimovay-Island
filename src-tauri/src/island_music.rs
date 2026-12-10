@@ -1,4 +1,8 @@
-//! Nimovay's Tauri adapter for the GPL-3.0 MotlySCL backend.
+//! Nimovay's Tauri adapter for the GPL-3.0 MotlySCL and ytm-rs backends.
+use crate::island_ytm::{
+    extract_youtube_url_target, is_safe_ytm_art_host, is_safe_ytm_page_host,
+    youtube_video_id, YtmClient, YTM_TRACK_ID_FLAG,
+};
 use crate::motly::{
     api::SoundCloudClient,
     audio::{
@@ -135,10 +139,20 @@ struct LocalPlaylist {
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Account {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    api_host: Option<String>,
+    #[serde(default)]
     token: Option<String>,
-    session: Option<String>,
-    host: Option<String>,
+    #[serde(default)]
     user: Option<User>,
+    #[serde(default)]
+    ytm_session: Option<crate::island_ytm::YtmSession>,
+}
+
+fn non_empty_trimmed(val: Option<&str>) -> Option<String> {
+    val.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 #[derive(Default)]
 struct Data {
@@ -151,6 +165,9 @@ struct Data {
     auth_generation: u64,
     auth_busy: bool,
     auth_cancel: Arc<AtomicBool>,
+    ytm_auth_generation: u64,
+    ytm_auth_busy: bool,
+    ytm_auth_cancel: Arc<AtomicBool>,
     loading: bool,
     ended: bool,
     error: String,
@@ -164,6 +181,7 @@ pub struct Music {
     app: tauri::AppHandle,
     dir: PathBuf,
     client: SoundCloudClient,
+    ytm: Arc<YtmClient>,
     data: Mutex<Data>,
     engine: Mutex<Option<Arc<AudioEngine>>>,
     tx: crossbeam_channel::Sender<AppEvent>,
@@ -171,6 +189,8 @@ pub struct Music {
     rt: tokio::runtime::Handle,
     network: tokio::sync::Semaphore,
     likes_cursors: Mutex<HashMap<(u64, usize), String>>,
+    ytm_search_cursors: Mutex<HashMap<String, String>>,
+    ytm_likes_cursors: Mutex<HashMap<usize, String>>,
 }
 
 fn find_track(d: &Data, id: u64) -> Option<&Track> {
@@ -212,6 +232,42 @@ fn record_resume_position(lib: &mut Library, track_id: u64, pos_secs: f64, durat
         lib.resume_positions.retain(|id, _| keep.contains(id));
     }
     changed
+}
+
+fn rename_local_playlist(lib: &mut Library, payload: &str) -> Result<(), String> {
+    let (id, raw_title) = payload
+        .split_once('|')
+        .ok_or("Thiếu mã hoặc tên playlist mới")?;
+    let title: String = raw_title.trim().chars().take(80).collect();
+    if title.is_empty() {
+        return Err("Hãy đặt tên playlist".into());
+    }
+    let p = lib
+        .playlists
+        .iter_mut()
+        .find(|p| p.id == id.trim())
+        .ok_or("Playlist không còn tồn tại")?;
+    p.title = title;
+    Ok(())
+}
+
+fn delete_local_playlist(lib: &mut Library, id: &str) -> Result<(), String> {
+    let before = lib.playlists.len();
+    lib.playlists.retain(|p| p.id != id.trim());
+    if lib.playlists.len() == before {
+        return Err("Playlist không còn tồn tại".into());
+    }
+    Ok(())
+}
+
+fn remove_local_playlist_track(lib: &mut Library, id: &str, track_id: u64) -> Result<(), String> {
+    let p = lib
+        .playlists
+        .iter_mut()
+        .find(|p| p.id == id.trim())
+        .ok_or("Playlist không còn tồn tại")?;
+    p.tracks.retain(|t| t.id != track_id);
+    Ok(())
 }
 
 fn clear_resume_position(lib: &mut Library, track_id: u64) -> bool {
@@ -261,18 +317,21 @@ fn build_play_queue(d: &Data, chosen: u64, wanted: &[u64]) -> Result<(Vec<Track>
 }
 
 fn public_track(t: &Track) -> Value {
+    let vid = youtube_video_id(t);
     json!({"id":t.id,"title":t.title,"artist":t.artist,"artist_id":t.artist_id,"duration_ms":t.duration_ms,
         "artwork_url":safe_art(t.artwork_url.as_deref()),"permalink_url":t.permalink_url,
-        "is_go_plus":t.is_go_plus,"liked":t.liked})
+        "is_go_plus":t.is_go_plus,"liked":t.liked,
+        "provider":if vid.is_some() { "youtube" } else { "soundcloud" },
+        "video_id":vid})
 }
 fn public_tracks(rows: &[Track]) -> Vec<Value> {
     rows.iter().map(public_track).collect()
 }
 fn safe_art(raw: Option<&str>) -> Option<String> {
     let u = url::Url::parse(raw?).ok()?;
+    let host = u.host_str()?;
     (u.scheme() == "https"
-        && u.host_str()
-            .is_some_and(|h| h == "sndcdn.com" || h.ends_with(".sndcdn.com")))
+        && (host == "sndcdn.com" || host.ends_with(".sndcdn.com") || is_safe_ytm_art_host(host)))
     .then(|| u.to_string())
 }
 fn allowed(window: &tauri::Window, write: bool) -> Result<(), String> {
@@ -311,11 +370,13 @@ impl Music {
             .and_then(|s| serde_json::from_str::<Account>(&s).ok())
             .unwrap_or_default();
         let client = SoundCloudClient::new(account.token.clone(), None)?;
+        let ytm = Arc::new(YtmClient::new(dir.clone())?);
         let (tx, rx) = crossbeam_channel::unbounded();
         let m = Arc::new(Self {
             app,
             dir,
             client,
+            ytm,
             data: Mutex::new(Data {
                 library,
                 account,
@@ -326,6 +387,9 @@ impl Music {
                 auth_generation: 0,
                 auth_busy: false,
                 auth_cancel: Arc::new(AtomicBool::new(false)),
+                ytm_auth_generation: 0,
+                ytm_auth_busy: false,
+                ytm_auth_cancel: Arc::new(AtomicBool::new(false)),
                 loading: false,
                 ended: false,
                 error: String::new(),
@@ -341,6 +405,8 @@ impl Music {
             rt: tauri::async_runtime::handle().inner().clone(),
             network: tokio::sync::Semaphore::new(3),
             likes_cursors: Mutex::new(HashMap::new()),
+            ytm_search_cursors: Mutex::new(HashMap::new()),
+            ytm_likes_cursors: Mutex::new(HashMap::new()),
         });
         if MUSIC.set(m.clone()).is_err() {
             return Ok(MUSIC.get().unwrap().clone());
@@ -349,18 +415,22 @@ impl Music {
         std::thread::Builder::new()
             .name("island-music-events".into())
             .spawn(move || {
-                let (session, host, user) = {
+                let (sid, api_host, token, user, ytm_sess) = {
                     let d = worker.data.lock().unwrap_or_else(|e| e.into_inner());
                     (
-                        d.account.session.clone(),
-                        d.account.host.clone(),
+                        d.account.session_id.clone(),
+                        d.account.api_host.clone(),
+                        d.account.token.clone(),
                         d.account.user.clone(),
+                        d.account.ytm_session.clone(),
                     )
                 };
                 worker.rt.block_on(async {
-                    worker.client.set_oauth_api_host(host).await;
-                    worker.client.set_oauth_session_id(session).await;
+                    worker.client.set_oauth_session_id(sid).await;
+                    worker.client.set_oauth_api_host(api_host).await;
+                    worker.client.set_oauth_token(token).await;
                     worker.client.set_user_id(user.map(|u| u.id)).await;
+                    worker.ytm.set_session(ytm_sess).await;
                 });
                 while let Ok(event) = rx.recv() {
                     worker.on_event(event);
@@ -418,7 +488,7 @@ impl Music {
     }
     fn remember(&self, tracks: &[Track]) {
         let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        if d.catalog.len() + tracks.len() > 1000 {
+        if d.catalog.len() + tracks.len() > 2000 {
             d.catalog.clear();
         }
         for t in tracks {
@@ -452,7 +522,9 @@ impl Music {
                 _ => "auto",
             },
             "auth_busy":d.auth_busy,
+            "ytm_auth_busy":d.ytm_auth_busy,
             "user":d.account.user.as_ref().map(|u|json!({"id":u.id,"username":u.username,"is_go_plus":u.is_go_plus})),
+            "ytm_user":d.account.ytm_session.as_ref().map(|s|json!({"name":s.user.name,"avatar_url":safe_art(s.user.avatar_url.as_deref())})),
             "eq_enabled":d.library.eq_enabled,"eq_gains":d.library.eq_gains});
         if collections {
             state["queue"] = json!(public_tracks(&d.queue));
@@ -525,6 +597,7 @@ impl Music {
             } else {
                 None
             };
+            let ytm_vid = youtube_video_id(&track).map(str::to_owned);
             engine.set_volume(d.volume);
             d.generation = engine.play_track(
                 self.client.clone(),
@@ -533,6 +606,8 @@ impl Music {
                     duration_hint_ms: track.duration_ms,
                     prefer_hq: true,
                     cache_limit_mb: 128,
+                    ytm_video_id: ytm_vid,
+                    ytm_client: Some(self.ytm.clone()),
                 },
             );
             d.index = Some(index);
@@ -722,19 +797,15 @@ impl Music {
                     return;
                 }
                 self.rt.block_on(async {
-                    self.client.set_oauth_token(None).await;
+                    self.client.set_oauth_session_id(Some(session_id.clone())).await;
                     self.client.set_oauth_api_host(Some(api_host.clone())).await;
-                    self.client
-                        .set_oauth_session_id(Some(session_id.clone()))
-                        .await;
+                    self.client.set_oauth_token(None).await;
                     self.client.set_user_id(Some(user.id)).await;
                 });
-                d.account = Account {
-                    token: None,
-                    session: Some(session_id),
-                    host: Some(api_host),
-                    user: Some(user),
-                };
+                d.account.session_id = Some(session_id);
+                d.account.api_host = Some(api_host);
+                d.account.token = None;
+                d.account.user = Some(user);
                 d.auth_busy = false;
                 d.error.clear();
                 if let Err(e) = self.save_account(&d) {
@@ -767,9 +838,131 @@ pub async fn music_state(
 }
 
 #[tauri::command]
-pub async fn music_login(window: tauri::Window, app: tauri::AppHandle) -> Result<(), String> {
+pub async fn music_login(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    mode: Option<String>,
+    manual_token: Option<String>,
+) -> Result<(), String> {
     allowed(&window, true)?;
-    let m = Music::get(app)?;
+    let login_mode = mode.as_deref().unwrap_or("motly");
+    if !matches!(login_mode, "motly" | "default" | "ytm_webview" | "ytm_cookie") {
+        return Err("Chế độ đăng nhập không hợp lệ".into());
+    }
+    let m = Music::get(app.clone())?;
+
+    if matches!(login_mode, "ytm_webview" | "ytm_cookie") {
+        let manual_cookie = if login_mode == "ytm_cookie" {
+            let raw = non_empty_trimmed(manual_token.as_deref()).ok_or_else(|| {
+                "Hãy dán Cookie từ music.youtube.com (có SAPISID) trước khi kết nối.".to_string()
+            })?;
+            Some(crate::island_ytm::parse_ytm_cookie_input(&raw)?)
+        } else {
+            None
+        };
+        let (ytm_cancel, ytm_gen) = {
+            let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
+            if d.ytm_auth_busy {
+                return Err(
+                    "Đang chờ đăng nhập YouTube Music. Hãy hoàn tất hoặc hủy phiên trước.".into(),
+                );
+            }
+            d.ytm_auth_generation += 1;
+            d.ytm_auth_busy = true;
+            d.error.clear();
+            d.ytm_auth_cancel = Arc::new(AtomicBool::new(false));
+            (d.ytm_auth_cancel.clone(), d.ytm_auth_generation)
+        };
+        m.emit();
+        let music_handle = m.clone();
+        tauri::async_runtime::spawn(async move {
+            let cookie_res: Result<String, Option<String>> = if let Some(c) = manual_cookie {
+                Ok(c)
+            } else {
+                match crate::island_web_login::spawn_web_login_helper(
+                    crate::island_web_login::WebLoginSite::YouTube,
+                    ytm_cancel.clone(),
+                    180,
+                )
+                .await
+                {
+                    Ok(crate::island_web_login::WebLoginOutcome::Cookie(c)) => Ok(c),
+                    Ok(crate::island_web_login::WebLoginOutcome::Cancelled) => {
+                        if ytm_cancel.load(Ordering::Acquire) {
+                            Err(None)
+                        } else {
+                            Err(Some("Đã đóng cửa sổ đăng nhập YouTube Music".into()))
+                        }
+                    }
+                    Ok(crate::island_web_login::WebLoginOutcome::Token(_)) => {
+                        Err(Some("Không lấy được cookie phiên YouTube Music".into()))
+                    }
+                    Ok(crate::island_web_login::WebLoginOutcome::Failed(err)) | Err(err) => {
+                        Err(if ytm_cancel.load(Ordering::Acquire) {
+                            None
+                        } else {
+                            Some(err)
+                        })
+                    }
+                }
+            };
+
+            let cookie_str = match cookie_res {
+                Ok(c) => c,
+                Err(maybe_err) => {
+                    let mut d = music_handle.data.lock().unwrap_or_else(|e| e.into_inner());
+                    if d.ytm_auth_generation == ytm_gen && d.ytm_auth_busy {
+                        d.ytm_auth_busy = false;
+                        if let Some(err) = maybe_err {
+                            d.error = err;
+                        }
+                    }
+                    drop(d);
+                    music_handle.emit();
+                    return;
+                }
+            };
+
+            if ytm_cancel.load(Ordering::Acquire) {
+                return;
+            }
+
+            match music_handle.ytm.verify_cookie_and_fetch_session(&cookie_str).await {
+                Ok(session) => {
+                    let commit_session = {
+                        let mut d = music_handle.data.lock().unwrap_or_else(|e| e.into_inner());
+                        if d.ytm_auth_generation != ytm_gen || !d.ytm_auth_busy {
+                            None
+                        } else {
+                            d.ytm_auth_busy = false;
+                            d.error.clear();
+                            d.account.ytm_session = Some(session.clone());
+                            if let Err(e) = music_handle.save_account(&d) {
+                                d.error = format!("Đã đăng nhập YouTube nhưng chưa lưu được phiên: {e}");
+                            }
+                            Some(session)
+                        }
+                    };
+                    if let Some(sess) = commit_session {
+                        music_handle.ytm.set_session(Some(sess)).await;
+                        music_handle.ytm_likes_cursors.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                        music_handle.emit();
+                    }
+                }
+                Err(err) => {
+                    let mut d = music_handle.data.lock().unwrap_or_else(|e| e.into_inner());
+                    if d.ytm_auth_generation == ytm_gen && d.ytm_auth_busy {
+                        d.ytm_auth_busy = false;
+                        d.error = err;
+                    }
+                    drop(d);
+                    music_handle.emit();
+                }
+            }
+        });
+        return Ok(());
+    }
+
     let (cancel, generation) = {
         let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
         if d.auth_busy {
@@ -791,10 +984,11 @@ pub async fn music_login(window: tauri::Window, app: tauri::AppHandle) -> Result
             }
         }
     });
+    let http = m.client.http_client();
     tauri::async_runtime::spawn(async move {
         crate::motly::api::oauth_login::run_browser_oauth_flow(
-            m.client.http_client(),
-            crate::motly::api::oauth_login::OAuthLoginMode::MotlyOnly,
+            http,
+            crate::motly::api::oauth_login::OAuthLoginMode::PrimaryWithFallback,
             cancel,
             generation,
             auth_tx,
@@ -806,25 +1000,53 @@ pub async fn music_login(window: tauri::Window, app: tauri::AppHandle) -> Result
 }
 
 #[tauri::command]
-pub async fn music_disconnect(window: tauri::Window, app: tauri::AppHandle) -> Result<(), String> {
+pub async fn music_disconnect(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    provider: Option<String>,
+) -> Result<(), String> {
     allowed(&window, true)?;
-    let m = Music::get(app)?;
-    let (session, host) = {
+    let m = Music::get(app.clone())?;
+    if provider.as_deref() == Some("youtube") {
+        {
+            let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
+            d.ytm_auth_cancel.store(true, Ordering::Release);
+            d.ytm_auth_generation += 1;
+            d.ytm_auth_busy = false;
+            d.account.ytm_session = None;
+            d.error.clear();
+            m.save_account(&d)?;
+        }
+        m.ytm_likes_cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        m.ytm.set_session(None).await;
+        m.emit();
+        return Ok(());
+    }
+    let (old_sid, old_host) = {
         let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
         d.auth_cancel.store(true, Ordering::Release);
         d.auth_generation += 1;
         d.auth_busy = false;
-        let previous = (d.account.session.clone(), d.account.host.clone());
-        d.account = Account::default();
+        let old_sid = d.account.session_id.take();
+        let old_host = d.account.api_host.take();
+        d.account.token = None;
+        d.account.user = None;
         m.save_account(&d)?;
-        previous
+        (old_sid, old_host)
     };
-    if let Some(session) = session {
-        SoundCloudClient::logout_remote_session(m.client.http_client(), session, host).await;
-    }
     m.client.set_oauth_session_id(None).await;
+    m.client.set_oauth_api_host(None).await;
     m.client.set_oauth_token(None).await;
     m.client.set_user_id(None).await;
+    if let Some(sid) = old_sid {
+        let http = m.client.http_client();
+        tauri::async_runtime::spawn(async move {
+            SoundCloudClient::logout_remote_session(http, sid, old_host).await;
+        });
+    }
     let eng = m.engine.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(e) = eng {
         e.stop();
@@ -854,7 +1076,7 @@ pub async fn music_catalog(
         .try_acquire()
         .map_err(|_| "Đang tải nhiều yêu cầu. Hãy đợi một chút rồi thử lại.")?;
     let user_id = m.data.lock().unwrap_or_else(|e| e.into_inner()).account.user.as_ref().map(|u| u.id);
-    let previous_session = m.data.lock().unwrap_or_else(|e| e.into_inner()).account.session.clone();
+    let previous_session = m.data.lock().unwrap_or_else(|e| e.into_inner()).account.session_id.clone();
     let result:Result<Value,String> = async { match section.as_str(){
         "discover"=>{
             let mood = query.as_deref().unwrap_or("lofi chill");
@@ -943,8 +1165,14 @@ pub async fn music_catalog(
         },
         "playlist"=>{let tracks=m.client.fetch_playlist_tracks(playlist_id.ok_or("Thiếu playlist")?).await?;m.remember(&tracks);Ok(json!({"tracks":public_tracks(&tracks)}))},
         "resolve"=>{
-            let raw=query.unwrap_or_default();let u=url::Url::parse(raw.trim()).map_err(|_|"Link SoundCloud không hợp lệ")?;
-            if u.scheme()!="https"||u.host_str()!=Some("soundcloud.com"){return Err("Hãy dán link https://soundcloud.com/nghe-si/bai-hat".into());}
+            let raw=query.unwrap_or_default();
+            if extract_youtube_url_target(raw.trim()).is_some() {
+                let tracks = m.ytm.resolve_url(raw.trim()).await?;
+                m.remember(&tracks);
+                return Ok(json!({"tracks": public_tracks(&tracks), "provider": "youtube"}));
+            }
+            let u=url::Url::parse(raw.trim()).map_err(|_|"Link SoundCloud hoặc YouTube không hợp lệ")?;
+            if u.scheme()!="https"||u.host_str()!=Some("soundcloud.com"){return Err("Hãy dán link https://soundcloud.com/... hoặc https://music.youtube.com/...".into());}
             let target=format!("{}/resolve?url={}",crate::motly::api::SC_API_V2,urlencoding::encode(u.as_str()));
             let value:Value=m.client.api_request_json(reqwest::Method::GET,&target).await?;
             if value["kind"]=="playlist"{let id=value["id"].as_u64().ok_or("Playlist thiếu ID")?;let tracks=m.client.fetch_playlist_tracks(id).await?;m.remember(&tracks);return Ok(json!({"tracks":public_tracks(&tracks)}));}
@@ -954,17 +1182,159 @@ pub async fn music_catalog(
             let track=crate::motly::api::catalog::map_raw_track(dto,false).ok_or("Không đọc được bài hát")?;
             debug_assert_eq!(track.id,id);m.remember(std::slice::from_ref(&track));Ok(json!({"tracks":[public_track(&track)]}))
         },
+        "ytm_discover"=>{
+            let mood = query.as_deref().unwrap_or("trending_vn").trim();
+            if mood.len() > 128 { return Err("Từ khóa quá dài".into()); }
+            let tracks = m.ytm.discover(mood).await?;
+            m.remember(&tracks);
+            Ok(json!({"tracks": public_tracks(&tracks), "has_more": false, "provider": "youtube"}))
+        },
+        "ytm_trending"=>{
+            let tracks = m.ytm.trending().await?;
+            m.remember(&tracks);
+            Ok(json!({"section": "ytm_trending", "tracks": public_tracks(&tracks), "provider": "youtube"}))
+        },
+        "ytm_search" | "ytm_search_videos"=>{
+            let q = query.unwrap_or_default();
+            let trimmed = q.trim();
+            if trimmed.is_empty() { return Err("Hãy nhập từ khóa tìm kiếm".into()); }
+            if trimmed.len() > 512 { return Err("Từ khóa quá dài".into()); }
+            let off = offset.unwrap_or(0);
+            let cursor_key = format!("{}|{}", section, trimmed.to_lowercase());
+            let token = if off == 0 {
+                None
+            } else {
+                m.ytm_search_cursors.lock().unwrap_or_else(|e| e.into_inner()).get(&cursor_key).cloned()
+            };
+            let (tracks, next) = if section == "ytm_search_videos" {
+                m.ytm.search_videos(trimmed, token.as_deref()).await?
+            } else {
+                m.ytm.search_songs(trimmed, token.as_deref()).await?
+            };
+            {
+                let mut cursors = m.ytm_search_cursors.lock().unwrap_or_else(|e| e.into_inner());
+                if cursors.len() > 64 { cursors.clear(); }
+                if let Some(ref tok) = next {
+                    cursors.insert(cursor_key, tok.clone());
+                } else {
+                    cursors.remove(&cursor_key);
+                }
+            }
+            m.remember(&tracks);
+            Ok(json!({"tracks": public_tracks(&tracks), "has_more": next.is_some() && !tracks.is_empty(), "provider": "youtube"}))
+        },
+        "ytm_related"=>{
+            let vid = query.as_deref().unwrap_or("").trim();
+            let tracks = m.ytm.related(vid).await?;
+            m.remember(&tracks);
+            Ok(json!({"section": "ytm_related", "tracks": public_tracks(&tracks), "provider": "youtube"}))
+        },
+        "ytm_resolve"=>{
+            let raw = query.unwrap_or_default();
+            let tracks = m.ytm.resolve_url(raw.trim()).await?;
+            m.remember(&tracks);
+            Ok(json!({"tracks": public_tracks(&tracks), "provider": "youtube"}))
+        },
+        "ytm_likes"=>{
+            let off = offset.unwrap_or(0);
+            let cursor = if off == 0 {
+                None
+            } else {
+                Some(
+                    m.ytm_likes_cursors
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&off)
+                        .cloned()
+                        .ok_or("Danh sách yêu thích YouTube đã thay đổi, hãy tải lại từ đầu")?,
+                )
+            };
+            let (tracks, next) = m.ytm.fetch_liked_tracks(cursor.as_deref()).await?;
+            {
+                let mut cursors = m.ytm_likes_cursors.lock().unwrap_or_else(|e| e.into_inner());
+                if off == 0 {
+                    cursors.clear();
+                }
+                if cursors.len() > 64 {
+                    cursors.clear();
+                }
+                if let Some(ref tok) = next {
+                    if !tracks.is_empty() {
+                        cursors.insert(off + tracks.len(), tok.clone());
+                    }
+                }
+            }
+            m.remember(&tracks);
+            Ok(json!({"tracks": public_tracks(&tracks), "has_more": next.is_some() && !tracks.is_empty(), "provider": "youtube"}))
+        },
+        "ytm_playlists"=>{
+            let playlists = m.ytm.fetch_library_playlists().await?;
+            Ok(json!({
+                "playlists": playlists.iter().map(|p| json!({
+                    "id": p.id,
+                    "title": p.title,
+                    "creator": p.creator,
+                    "track_count": p.track_count,
+                    "artwork_url": safe_art(p.artwork_url.as_deref()),
+                    "provider": "youtube"
+                })).collect::<Vec<_>>(),
+                "provider": "youtube"
+            }))
+        },
+        "ytm_playlist"=>{
+            let pid = query.unwrap_or_default();
+            if pid.trim().is_empty() {
+                return Err("Thiếu mã playlist YouTube".into());
+            }
+            let tracks = m.ytm.fetch_playlist_tracks(pid.trim()).await?;
+            m.remember(&tracks);
+            Ok(json!({"tracks": public_tracks(&tracks), "provider": "youtube"}))
+        },
+        "ytm_history"=>{
+            let tracks = m.ytm.fetch_history_tracks().await?;
+            m.remember(&tracks);
+            Ok(json!({"tracks": public_tracks(&tracks), "provider": "youtube"}))
+        },
         _=>Err("Mục nhạc không hợp lệ".into())
     } }.await;
-    if result
+    if section.starts_with("ytm_") {
+        if result
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.to_lowercase().contains("hết hạn"))
+        {
+            let cleared = {
+                let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
+                if d.account.ytm_session.is_some() {
+                    d.account.ytm_session = None;
+                    d.error = "Phiên YouTube Music đã hết hạn. Hãy kết nối lại.".into();
+                    let _ = m.save_account(&d);
+                    true
+                } else {
+                    false
+                }
+            };
+            if cleared {
+                m.ytm_likes_cursors
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                m.ytm.set_session(None).await;
+                m.emit();
+            }
+        }
+    } else if result
         .as_ref()
         .err()
-        .is_some_and(|e| e.contains("401") || e.to_lowercase().contains("session expired"))
+        .is_some_and(|e| e.contains("401"))
     {
-        let invalidate = {
+        let cleared = {
             let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
-            if previous_session.is_some() && d.account.session == previous_session {
-                d.account = Account::default();
+            if previous_session.is_some() && d.account.session_id == previous_session {
+                d.account.session_id = None;
+                d.account.api_host = None;
+                d.account.token = None;
+                d.account.user = None;
                 d.error =
                     "Phiên SoundCloud đã hết hạn. Hãy đăng nhập lại; hàng đợi vẫn được giữ.".into();
                 let _ = m.save_account(&d);
@@ -973,8 +1343,10 @@ pub async fn music_catalog(
                 false
             }
         };
-        if invalidate {
+        if cleared {
             m.client.set_oauth_session_id(None).await;
+            m.client.set_oauth_api_host(None).await;
+            m.client.set_oauth_token(None).await;
             m.client.set_user_id(None).await;
             m.emit();
         }
@@ -1003,6 +1375,9 @@ pub async fn music_action(
         if let Some(id) = track_id {
             let missing = find_track(&m.data.lock().unwrap_or_else(|e| e.into_inner()), id).is_none();
             if missing {
+                if id >= YTM_TRACK_ID_FLAG {
+                    return Err("Bài hát YouTube không còn trong bộ nhớ đệm, hãy tìm lại".into());
+                }
                 let _permit = m.network.try_acquire()
                     .map_err(|_| "Đang tải nhạc, hãy đợi một chút rồi thử lại")?;
                 let target = format!("{}/tracks/{}?access=playable,preview,blocked", crate::motly::api::SC_API_V2, id);
@@ -1189,6 +1564,58 @@ pub async fn music_action(
             }
             m.commit_library(&mut d, previous)?;
         }
+        "add_playlist_bulk" => {
+            let wanted = ids.unwrap_or_default();
+            if wanted.is_empty() {
+                return Err("Chưa có bài hát nào để thêm vào playlist".into());
+            }
+            if wanted.len() > 200 {
+                return Err("Chọn tối đa 200 bài một lần".into());
+            }
+            let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = d.library.clone();
+            let resolved: Vec<Track> = wanted
+                .iter()
+                .filter_map(|id| find_track(&d, *id).cloned())
+                .collect();
+            let p = d
+                .library
+                .playlists
+                .iter_mut()
+                .find(|p| Some(&p.id) == name.as_ref())
+                .ok_or("Playlist không còn tồn tại")?;
+            for t in resolved {
+                if p.tracks.len() >= 200 {
+                    break;
+                }
+                if !p.tracks.iter().any(|existing| existing.id == t.id) {
+                    p.tracks.push(t);
+                }
+            }
+            m.commit_library(&mut d, previous)?;
+        }
+        "rename_playlist" => {
+            let payload = name.as_deref().unwrap_or("");
+            let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = d.library.clone();
+            rename_local_playlist(&mut d.library, payload)?;
+            m.commit_library(&mut d, previous)?;
+        }
+        "delete_playlist" => {
+            let pid = name.as_deref().unwrap_or("");
+            let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = d.library.clone();
+            delete_local_playlist(&mut d.library, pid)?;
+            m.commit_library(&mut d, previous)?;
+        }
+        "remove_playlist_track" => {
+            let pid = name.as_deref().unwrap_or("");
+            let tid = track_id.ok_or("Thiếu bài hát cần xóa")?;
+            let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = d.library.clone();
+            remove_local_playlist_track(&mut d.library, pid, tid)?;
+            m.commit_library(&mut d, previous)?;
+        }
         "remove_queue" => {
             let index = value
                 .filter(|v| v.is_finite() && *v >= 0.0)
@@ -1248,6 +1675,105 @@ pub async fn music_like_soundcloud(
     m.client.set_track_liked(user, track_id, liked).await
 }
 
+#[tauri::command]
+pub async fn music_like_youtube(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    video_id: String,
+    liked: bool,
+) -> Result<(), String> {
+    allowed(&window, true)?;
+    let m = Music::get(app)?;
+    if m
+        .data
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .account
+        .ytm_session
+        .is_none()
+    {
+        return Err("Cần đăng nhập YouTube Music".into());
+    }
+    m.ytm.set_track_liked(&video_id, liked).await
+}
+
+#[tauri::command]
+pub async fn music_ytm_playlist_mutate(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    op: String,
+    playlist_id: Option<String>,
+    title: Option<String>,
+    video_ids: Option<Vec<String>>,
+) -> Result<Value, String> {
+    allowed(&window, true)?;
+    let m = Music::get(app)?;
+    let _permit = m
+        .network
+        .try_acquire()
+        .map_err(|_| "Đang tải nhiều yêu cầu. Hãy đợi một chút rồi thử lại.")?;
+    if m.data
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .account
+        .ytm_session
+        .is_none()
+    {
+        return Err("Cần đăng nhập YouTube Music".into());
+    }
+    let vids = video_ids.unwrap_or_default();
+    let result: Result<Value, String> = match op.as_str() {
+        "create" => {
+            let pid = m
+                .ytm
+                .create_playlist(title.as_deref().unwrap_or(""), &vids)
+                .await?;
+            Ok(json!({ "ok": true, "playlist_id": pid }))
+        }
+        "add" => {
+            let pid = playlist_id.as_deref().unwrap_or("");
+            m.ytm.add_videos_to_playlist(pid, &vids).await?;
+            Ok(json!({ "ok": true }))
+        }
+        "remove" => {
+            let pid = playlist_id.as_deref().unwrap_or("");
+            let vid = vids
+                .first()
+                .map(String::as_str)
+                .ok_or("Thiếu bài hát cần xóa khỏi playlist")?;
+            m.ytm.remove_video_from_playlist(pid, vid).await?;
+            Ok(json!({ "ok": true }))
+        }
+        _ => Err("Thao tác playlist YouTube không hợp lệ".into()),
+    };
+    if result
+        .as_ref()
+        .err()
+        .is_some_and(|e| e.to_lowercase().contains("hết hạn"))
+    {
+        let cleared = {
+            let mut d = m.data.lock().unwrap_or_else(|e| e.into_inner());
+            if d.account.ytm_session.is_some() {
+                d.account.ytm_session = None;
+                d.error = "Phiên YouTube Music đã hết hạn. Hãy kết nối lại.".into();
+                let _ = m.save_account(&d);
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            m.ytm_likes_cursors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            m.ytm.set_session(None).await;
+            m.emit();
+        }
+    }
+    result
+}
+
 pub(crate) fn internal_media_candidate(
     known: Option<&str>,
     include_thumb: bool,
@@ -1303,6 +1829,7 @@ pub(crate) fn internal_media_candidate(
         },
         shuffle: d.shuffle,
         can_shuffle: true,
+        video_id: youtube_video_id(t).unwrap_or_default().to_string(),
         ..Default::default()
     };
     Some(InternalMediaCandidate {
@@ -1394,12 +1921,18 @@ pub fn shutdown_music() {
         if let Ok(mut d) = m.data.lock() {
             d.auth_cancel.store(true, Ordering::Release);
             d.auth_busy = false;
+            d.ytm_auth_cancel.store(true, Ordering::Release);
+            d.ytm_auth_busy = false;
         }
         let eng = m.engine.lock().ok().and_then(|g| g.clone());
         if let Some(e) = eng {
             e.shutdown_audio();
         }
     }
+}
+
+pub(crate) fn ytm_client() -> Option<Arc<YtmClient>> {
+    MUSIC.get().map(|m| m.ytm.clone())
 }
 
 #[cfg(test)]
@@ -1478,6 +2011,8 @@ mod tests {
                 duration_hint_ms: track.duration_ms,
                 prefer_hq: false,
                 cache_limit_mb: 16,
+                ytm_video_id: None,
+                ytm_client: None,
             },
         );
         let deadline = Instant::now() + Duration::from_secs(25);
@@ -1565,6 +2100,8 @@ mod tests {
                 duration_hint_ms: 8000,
                 prefer_hq: false,
                 cache_limit_mb: 16,
+                ytm_video_id: None,
+                ytm_client: None,
             },
         );
         let deadline = Instant::now() + Duration::from_secs(8);
@@ -1602,6 +2139,8 @@ mod tests {
     #[test]
     fn artwork_and_public_metadata_do_not_expose_auth() {
         assert!(safe_art(Some("https://i1.sndcdn.com/art.jpg")).is_some());
+        assert!(safe_art(Some("https://lh3.googleusercontent.com/abc=w544-h544-l90-rj")).is_some());
+        assert!(safe_art(Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")).is_some());
         for u in [
             "http://i1.sndcdn.com/a",
             "https://evil.example/a",
@@ -1706,14 +2245,75 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn account_deserializes_legacy_and_motly_session_formats() {
+        let legacy: Account = serde_json::from_str(r#"{"token":"2-123-456-tok"}"#).unwrap();
+        assert_eq!(legacy.token.as_deref(), Some("2-123-456-tok"));
+        assert_eq!(legacy.session_id, None);
+
+        let motly: Account = serde_json::from_str(
+            r#"{"session_id":"sid_motly_1","api_host":"https://motlysuana.org","user":{"id":7,"username":"duy","is_go_plus":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(motly.session_id.as_deref(), Some("sid_motly_1"));
+        assert_eq!(motly.api_host.as_deref(), Some("https://motlysuana.org"));
+        assert_eq!(motly.user.as_ref().map(|u| u.username.as_str()), Some("duy"));
+    }
+
+    #[test]
+    fn ytm_ui_snapshot_never_exposes_session_cookies() {
+        let sess = crate::island_ytm::YtmSession {
+            cookie: "SAPISID=super_secret_sapisid_99; SID=secret_sid_99".into(),
+            session_index: 0,
+            page_id: Some("brand_page_1".into()),
+            visitor_data: Some("Cgt_visitor".into()),
+            user: crate::island_ytm::YtmUser {
+                name: "Duy Channel".into(),
+                avatar_url: Some("https://lh3.googleusercontent.com/avatar=w544-h544-l90-rj".into()),
+            },
+        };
+        let ui_json = json!({
+            "ytm_user": {
+                "name": sess.user.name,
+                "avatar_url": safe_art(sess.user.avatar_url.as_deref()),
+            }
+        })
+        .to_string();
+        assert!(ui_json.contains("Duy Channel"));
+        assert!(!ui_json.contains("super_secret_sapisid_99"));
+        assert!(!ui_json.contains("secret_sid_99"));
+    }
+
+    #[test]
+    fn local_playlist_rename_remove_and_delete_helpers_work() {
+        let mut lib = Library::default();
+        lib.playlists.push(LocalPlaylist {
+            id: "pl_1".into(),
+            title: "Old Name".into(),
+            tracks: vec![queue_track(10), queue_track(20)],
+        });
+        rename_local_playlist(&mut lib, "pl_1|  New Liquid Mix  ").unwrap();
+        assert_eq!(lib.playlists[0].title, "New Liquid Mix");
+        assert!(rename_local_playlist(&mut lib, "pl_1|   ").is_err());
+
+        remove_local_playlist_track(&mut lib, "pl_1", 10).unwrap();
+        assert_eq!(lib.playlists[0].tracks.len(), 1);
+        assert_eq!(lib.playlists[0].tracks[0].id, 20);
+
+        delete_local_playlist(&mut lib, "pl_1").unwrap();
+        assert!(lib.playlists.is_empty());
+        assert!(delete_local_playlist(&mut lib, "pl_1").is_err());
+    }
 }
 
 #[tauri::command]
 pub async fn music_open_track(window: tauri::Window, url: String) -> Result<(), String> {
     allowed(&window, true)?;
     let parsed = url::Url::parse(&url).map_err(|_| "Link không hợp lệ")?;
-    if parsed.scheme() != "https" || parsed.host_str() != Some("soundcloud.com") {
-        return Err("Chỉ mở link SoundCloud".into());
+    let host = parsed.host_str().unwrap_or("");
+    if parsed.scheme() != "https" || (host != "soundcloud.com" && !is_safe_ytm_page_host(host)) {
+        return Err("Chỉ mở link SoundCloud hoặc YouTube Music".into());
     }
     webbrowser::open(parsed.as_str()).map_err(|e| e.to_string())?;
     Ok(())

@@ -44,7 +44,7 @@ pub fn resolve_session_hosts(pinned_host: Option<&str>) -> &'static [&'static st
 }
 
 /// Direct SoundCloud API v2 client supporting both `oauth_token` (direct api-v2 non-DRM HQ)
-/// and one-click `oauth_session_id` (OAuth Allow flow via `motlysuana.org` or backup hosts).
+/// and one-click `oauth_session_id` (MotlySCL OAuth Allow flow via `motlysuana.org` or backup hosts).
 #[derive(Clone)]
 pub struct SoundCloudClient {
     pub(crate) http: Client,
@@ -199,10 +199,6 @@ impl SoundCloudClient {
         *self.user_id.write().await = id;
     }
 
-    pub async fn current_client_id(&self) -> Option<String> {
-        self.client_id.read().await.clone()
-    }
-
     pub async fn current_session_id(&self) -> Option<String> {
         self.oauth_session_id.read().await.clone()
     }
@@ -210,7 +206,6 @@ impl SoundCloudClient {
     pub async fn has_direct_token(&self) -> bool {
         self.oauth_token.read().await.is_some()
     }
-
 
     pub(crate) async fn oauth_token_value(&self) -> Option<String> {
         self.oauth_token.read().await.clone()

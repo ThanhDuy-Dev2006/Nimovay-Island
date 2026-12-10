@@ -129,12 +129,13 @@ $env:NIMOVAY_SKIP_LOCAL_ENV = "1"
 npm run tauri build
 ```
 
-> Public builds ship with zero embedded secrets. For Google Tasks & Google Calendar 2-way sync, import your own Desktop OAuth `client_secret.json` in **Settings**. When signing into remote SoundCloud in Nimovay Music, auth traffic routes via third-party intermediary `motlysuana.org`.
+> Public builds ship with zero embedded secrets. For Google Tasks & Google Calendar 2-way sync, import your own Desktop OAuth `client_secret.json` in **Settings**. YouTube Music streaming and word-synced karaoke run directly without login (optional account sign-in uses an isolated WebView2 window or Cookie import, stored DPAPI-encrypted on-device); SoundCloud login uses MotlySCL browser OAuth (`motlysuana.org`).
 
 ---
 
 ## Credits & References
 
 - **Music Engine Reference:** **[MotlySCL](https://github.com/motly-suana/MotlySCL)** by **Motlysuana** — https://github.com/motly-suana/MotlySCL (`GPL-3.0`, [THIRD_PARTY_NOTICES_MOTLY.md](THIRD_PARTY_NOTICES_MOTLY.md) & [src/music-licenses.txt](src/music-licenses.txt)).
+- **YouTube Music & Synced Karaoke Reference:** **[ytm-rs](https://github.com/grapedjuice/ytm-rs)** by **grapedjuice** — https://github.com/grapedjuice/ytm-rs (`GPL-3.0-only`, [src/music-licenses.txt](src/music-licenses.txt)).
 - **Taskbar Glass Notices:** [THIRD_PARTY_NOTICES_TASKBAR.md](THIRD_PARTY_NOTICES_TASKBAR.md) · **License:** [`GPL-3.0-only`](LICENSE).
 - **Maintainer:** [ThanhDuy-Dev2006](https://github.com/ThanhDuy-Dev2006) · [Issues](https://github.com/ThanhDuy-Dev2006/Nimovay-Island/issues)

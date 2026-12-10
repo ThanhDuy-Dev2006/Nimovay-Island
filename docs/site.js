@@ -161,7 +161,7 @@
     "priv.gL1": "is requested solely to sync your own tasks between your Windows desktop and Google Tasks.",
     "priv.gL2": "is requested only when enabling 2-way Google Calendar sync.",
     "priv.gL3": "is used solely to show your linked email address in Settings.",
-    "priv.gL4": "Tokens stay encrypted on your device and can be revoked anytime via Disconnect or Google Account permissions. SoundCloud login in Music optionally routes through third-party relay motlysuana.org.",
+    "priv.gL4": "Tokens stay encrypted on your device via DPAPI and can be revoked anytime via Disconnect or Google Account permissions. Optional YouTube Music sign-in uses an isolated WebView2 window (or Cookie import) stored with DPAPI; SoundCloud login uses MotlySCL browser OAuth (motlysuana.org).",
     "priv.btnPriv": "Read Privacy Policy",
     "priv.btnTerms": "Terms of Service",
 
@@ -170,7 +170,7 @@
     "dl.note": "Open-source unsigned build: if Windows SmartScreen shows a warning on first launch, choose More info -> Run anyway. You can also compile directly from GitHub source.",
 
     "foot.desc": "Nimovay — Open-Source Windows Desktop Companion (GPL-3.0-only). Built with Tauri v2, Rust & Win32.",
-    "foot.credit": "Music backend inspired by MotlySCL (Motlysuana)."
+    "foot.credit": "Music backend & karaoke inspired by MotlySCL (Motlysuana) & ytm-rs (grapedjuice)."
   };
 
   const ORIGINALS = new Map();

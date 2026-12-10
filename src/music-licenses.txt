@@ -2,7 +2,12 @@ Nimovay Music integrates the MotlySCL 1.7.1 Rust backend.
 Upstream: https://github.com/motly-suana/MotlySCL
 License: GNU GPL version 3. See LICENSE.
 Modifications: module paths, Nimovay playback/event adapter, custom Tauri frontend; egui, OpenGL, tray and original main loop excluded.
-No upstream account, password or client secret is embedded in Nimovay. Browser sign-in uses the Motly gateway selected by the user.
+No upstream account, password or client secret is embedded in Nimovay. Authentication opens the user's browser through MotlySCL's SoundCloud OAuth flow or connects YouTube Music directly on the user's device.
+
+Nimovay Music & Synced Lyrics adapt YouTube Music InnerTube catalog/stream resolution and Better-Lyrics/karaoke timing logic from ytm-rs:
+Upstream: https://github.com/grapedjuice/ytm-rs
+License: GNU GPL version 3 (GPL-3.0-only).
+Modifications: async tokio InnerTube/lyrics pipeline adapted to Tauri IPC, DiskStreamSink HTTP range streaming with public-DNS SSRF checks, and WebView karaoke CSS/rAF renderer. No proprietary proxy or third-party credentials included.
 
 UI interaction patterns adapted for Nimovay Music:
 - Lucian UX/UI Prompt (#001, #022, #039, #459, #474, #475)

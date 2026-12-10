@@ -437,14 +437,14 @@ static ENGLISH_STRINGS: Strings = Strings {
     browser_tab_manual: "Manual Token (F12)",
     recommended_badge: "RECOMMENDED",
     chromium_heading: "1-Click Browser Authorization (Chrome, Edge, Brave, Opera, Cốc Cốc & All Browsers)",
-    chromium_desc: "Sign in safely through Motly Auth API (motlysuana.org). Your default browser opens SoundCloud's official Allow screen — no DevTools or cookie copying required. Chromium browsers (v127+) encrypt cookies with App-Bound protection, so 1-click OAuth is recommended.",
+    chromium_desc: "Sign in directly with SoundCloud OAuth 2.1 (PKCE). Your default browser opens SoundCloud's official authorization screen and returns directly to Nimovay's local 127.0.0.1 callback without any third-party relay.",
     signin_browser_allow_btn: "Sign in with SoundCloud (Browser Allow)",
     connecting_btn: "Connecting...",
-    use_backup_server_btn: "Use Backup Auth Server",
-    gateway_hint: "Primary API: motlysuana.org (OAuth 2.1 + PKCE) · Automatic fallback to backup servers if unreachable",
+    use_backup_server_btn: "Reconfigure OAuth App",
+    gateway_hint: "Direct SoundCloud OAuth 2.1 (PKCE) via secure.soundcloud.com -> http://127.0.0.1 callback (no third-party proxy)",
     waiting_browser_allow: "Waiting for 'Allow' confirmation in your browser...",
-    server_motly_badge: "Server: motlysuana.org",
-    server_backup_badge: "Server: Backup OAuth",
+    server_motly_badge: "Direct: secure.soundcloud.com",
+    server_backup_badge: "Direct: Local Loopback",
     open_link_btn: "Open Link",
     copy_link_btn: "Copy Link",
     cancel_btn: "Cancel",
@@ -467,12 +467,12 @@ static ENGLISH_STRINGS: Strings = Strings {
     sign_out_btn: "Sign Out",
     standard_account: "Standard Account",
     mode_direct_api: "Direct api-v2",
-    mode_motly_oauth: "Motly Auth (motlysuana.org)",
-    mode_backup_oauth: "Backup OAuth",
+    mode_motly_oauth: "SoundCloud OAuth 2.1 (Direct)",
+    mode_backup_oauth: "Direct OAuth",
     mode_signed_in: "Signed In",
 
-    toast_opening_browser: "Opening SoundCloud sign-in via motlysuana.org in your browser...",
-    toast_opening_backup_browser: "Opening SoundCloud sign-in via backup server in your browser...",
+    toast_opening_browser: "Opening SoundCloud OAuth (secure.soundcloud.com) in your browser...",
+    toast_opening_backup_browser: "Opening SoundCloud OAuth in your browser...",
     toast_oauth_cancelled: "Browser sign-in cancelled",
     toast_cookie_imported: "Imported Firefox / Zen session cookie, verifying...",
     toast_cookie_not_found: "No SoundCloud cookie found in Firefox/Zen profiles — use Browser Allow login instead.",
@@ -659,14 +659,14 @@ static VIETNAMESE_STRINGS: Strings = Strings {
     browser_tab_manual: "Nhập Token (F12)",
     recommended_badge: "KHUYÊN DÙNG",
     chromium_heading: "Đăng nhập 1-Click qua Trình duyệt (Chrome, Edge, Brave, Opera, Cốc Cốc & Mọi trình duyệt)",
-    chromium_desc: "Đăng nhập an toàn qua máy chủ chính thức Motly Auth API (motlysuana.org). Trình duyệt sẽ mở trang xác nhận Allow của SoundCloud — không cần mở F12 hay sao chép cookie. Chrome/Edge (v127+) khóa cookie bằng App-Bound Encryption nên đăng nhập 1-click là tối ưu nhất.",
+    chromium_desc: "Đăng nhập trực tiếp bằng SoundCloud OAuth 2.1 (PKCE). Trình duyệt sẽ mở trang ủy quyền chính thức của SoundCloud và trả mã trực tiếp về cổng cục bộ 127.0.0.1 của Nimovay — không qua máy chủ trung gian.",
     signin_browser_allow_btn: "Đăng nhập SoundCloud (Browser Allow)",
     connecting_btn: "Đang kết nối...",
-    use_backup_server_btn: "Dùng máy chủ dự phòng",
-    gateway_hint: "Máy chủ chính: motlysuana.org (OAuth 2.1 + PKCE) · Tự động chuyển sang máy chủ dự phòng nếu gặp lỗi kết nối",
+    use_backup_server_btn: "Cấu hình OAuth App",
+    gateway_hint: "Kết nối trực tiếp SoundCloud OAuth 2.1 (PKCE) qua secure.soundcloud.com -> callback 127.0.0.1 (không qua trung gian)",
     waiting_browser_allow: "Đang chờ bạn bấm 'Allow' xác nhận trên trình duyệt...",
-    server_motly_badge: "Máy chủ: motlysuana.org",
-    server_backup_badge: "Máy chủ: Dự phòng (Backup)",
+    server_motly_badge: "Trực tiếp: secure.soundcloud.com",
+    server_backup_badge: "Cục bộ: 127.0.0.1 Callback",
     open_link_btn: "Mở lại liên kết",
     copy_link_btn: "Sao chép liên kết",
     cancel_btn: "Hủy",
@@ -689,12 +689,12 @@ static VIETNAMESE_STRINGS: Strings = Strings {
     sign_out_btn: "Đăng xuất",
     standard_account: "Tài khoản Tiêu chuẩn",
     mode_direct_api: "Direct api-v2",
-    mode_motly_oauth: "Motly Auth (motlysuana.org)",
-    mode_backup_oauth: "OAuth Dự phòng",
+    mode_motly_oauth: "SoundCloud OAuth 2.1 (Trực tiếp)",
+    mode_backup_oauth: "OAuth Trực tiếp",
     mode_signed_in: "Đã đăng nhập",
 
-    toast_opening_browser: "Đang mở trang đăng nhập SoundCloud qua motlysuana.org...",
-    toast_opening_backup_browser: "Đang mở trang đăng nhập SoundCloud qua máy chủ dự phòng...",
+    toast_opening_browser: "Đang mở trang ủy quyền SoundCloud (secure.soundcloud.com)...",
+    toast_opening_backup_browser: "Đang mở trang ủy quyền SoundCloud...",
     toast_oauth_cancelled: "Đã hủy đăng nhập qua trình duyệt",
     toast_cookie_imported: "Đã nhập cookie từ Firefox / Zen, đang xác thực...",
     toast_cookie_not_found: "Không tìm thấy cookie SoundCloud trong Firefox/Zen — hãy dùng đăng nhập 1-Click Browser Allow.",
@@ -822,14 +822,14 @@ pub fn signed_in_toast(lang: Language, username: &str) -> String {
 pub fn signed_in_oauth_toast(lang: Language, username: &str, is_primary: bool) -> String {
     match (lang, is_primary) {
         (Language::English, true) => {
-            format!("Signed in via Motly Auth (motlysuana.org) as {username}")
+            format!("Signed in via direct SoundCloud OAuth as {username}")
         }
-        (Language::English, false) => format!("Signed in via backup OAuth as {username}"),
+        (Language::English, false) => format!("Signed in directly as {username}"),
         (Language::Vietnamese, true) => {
-            format!("Đã đăng nhập qua motlysuana.org với tên {username}")
+            format!("Đã đăng nhập trực tiếp SoundCloud OAuth với tên {username}")
         }
         (Language::Vietnamese, false) => {
-            format!("Đã đăng nhập qua máy chủ dự phòng với tên {username}")
+            format!("Đã đăng nhập trực tiếp với tên {username}")
         }
     }
 }
@@ -877,8 +877,8 @@ mod tests {
         assert_ne!(en.nav_search, vi.nav_search);
         assert!(!en.chromium_desc.is_empty());
         assert!(!vi.chromium_desc.is_empty());
-        assert!(en.gateway_hint.contains("motlysuana.org"));
-        assert!(vi.gateway_hint.contains("motlysuana.org"));
+        assert!(en.gateway_hint.contains("secure.soundcloud.com"));
+        assert!(vi.gateway_hint.contains("secure.soundcloud.com"));
     }
 
     #[test]
@@ -889,6 +889,6 @@ mod tests {
             eq_preset_label(Language::Vietnamese, "Bass Boost"),
             "Tăng Bass"
         );
-        assert!(signed_in_oauth_toast(Language::Vietnamese, "Minh", true).contains("motlysuana.org"));
+        assert!(signed_in_oauth_toast(Language::Vietnamese, "Minh", true).contains("SoundCloud OAuth"));
     }
 }

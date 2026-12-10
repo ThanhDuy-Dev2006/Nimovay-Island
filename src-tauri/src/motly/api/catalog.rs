@@ -443,7 +443,7 @@ impl SoundCloudClient {
             let method = if liked { Method::POST } else { Method::DELETE };
             return self.scnative_send_empty(method, &path).await;
         }
-        Err("Sign in to like tracks".to_string())
+        Err("Hãy kết nối SoundCloud để thích bài hát".to_string())
     }
 
     pub async fn fetch_playlists(&self, user_id: u64) -> Result<Vec<Playlist>, String> {

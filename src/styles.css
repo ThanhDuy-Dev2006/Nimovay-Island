@@ -2124,6 +2124,119 @@ svg.ctl {
   box-shadow: 0 0 8px rgba(56, 189, 248, 0.85);
 }
 
+.lyr li.is-duet-right {
+  text-align: right;
+  transform-origin: right center;
+  padding-left: 8px;
+  padding-right: 12px;
+}
+
+.lyr li.is-duet-right.on::before {
+  left: auto;
+  right: 2px;
+}
+
+.lyr li .k-word {
+  display: inline-block;
+  white-space: pre-wrap;
+  transition: transform 0.16s ease, filter 0.16s ease;
+}
+
+.lyr li.on .k-word {
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  background-image: linear-gradient(90deg, #ffffff 0%, #ffffff var(--fill, 0%), rgba(226, 232, 240, 0.45) var(--fill, 0%), rgba(226, 232, 240, 0.45) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+}
+
+.lyr li.on .k-word.is-lit {
+  transform: translateY(-0.5px);
+  filter: drop-shadow(0 0 8px rgba(56, 189, 248, 0.52));
+}
+
+.lyr li .k-bg {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  font-weight: 500;
+  opacity: 0.78;
+}
+
+.lyr li .lyr-roman {
+  display: block;
+  margin-top: 2px;
+  font-size: 10.5px;
+  font-weight: 450;
+  color: rgba(203, 213, 225, 0.66);
+}
+
+.lyr li .k-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 1px;
+}
+
+.lyr li .k-dots span {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.36);
+}
+
+.lyr li.on .k-dots span {
+  background: #38bdf8;
+  animation: lyrDotPulse 1.3s ease-in-out infinite;
+}
+
+.lyr li.on .k-dots span:nth-child(2) { animation-delay: 0.2s; }
+.lyr li.on .k-dots span:nth-child(3) { animation-delay: 0.4s; }
+
+@keyframes lyrDotPulse {
+  0%, 100% { transform: scale(0.8); opacity: 0.45; }
+  50% { transform: scale(1.18); opacity: 1; }
+}
+
+body.reduce-fx .lyr li.on .k-word {
+  color: #ffffff;
+  -webkit-text-fill-color: #ffffff;
+  background-image: none;
+  -webkit-background-clip: border-box;
+  background-clip: border-box;
+}
+body.reduce-fx .lyr li.on .k-word.is-lit {
+  transform: none;
+  filter: none;
+}
+body.reduce-fx .lyr li.on .k-dots span {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lyr li.on .k-word {
+    color: #ffffff;
+    -webkit-text-fill-color: #ffffff;
+    background-image: none;
+    -webkit-background-clip: border-box;
+    background-clip: border-box;
+  }
+  .lyr li.on .k-word.is-lit {
+    transform: none;
+    filter: none;
+  }
+  .lyr li.on .k-dots span {
+    animation: none;
+  }
+  .mini-lyr-line.is-karaoke:not(.dim) {
+    color: #ffffff;
+    -webkit-text-fill-color: #ffffff;
+    background-image: none;
+    -webkit-background-clip: border-box;
+    background-clip: border-box;
+  }
+}
+
 /* ============================================================
    PAGE 2: POMODORO FOCUS TIMER (CLEAN FLEX LAYOUT)
 ============================================================ */
@@ -4340,6 +4453,22 @@ body.is-resizing-ai {
   -webkit-text-fill-color: rgba(226, 232, 240, 0.72) !important;
   font-weight: 500;
   text-shadow: none;
+}
+
+.mini-lyr-line.is-karaoke:not(.dim) {
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  background-image: linear-gradient(90deg, #ffffff 0%, #ffffff var(--mini-fill, 0%), rgba(226, 232, 240, 0.56) var(--mini-fill, 0%), rgba(226, 232, 240, 0.56) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+}
+
+body.reduce-fx .mini-lyr-line.is-karaoke:not(.dim) {
+  color: #ffffff;
+  -webkit-text-fill-color: #ffffff;
+  background-image: none;
+  -webkit-background-clip: border-box;
+  background-clip: border-box;
 }
 
 .mini-lyr-bars {

@@ -19,6 +19,9 @@ const LOW_MEM_WEBVIEW2_ARGS: &str = concat!(
 );
 
 fn main() {
+    if let Some(code) = island_lib::maybe_run_web_login_from_args() {
+        std::process::exit(code);
+    }
     unsafe {
         std::env::set_var("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "0");
         if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {

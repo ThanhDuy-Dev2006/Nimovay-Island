@@ -447,6 +447,7 @@ let mediaState = {
   artist: "",
   album: "",
   sourceApp: "",
+  videoId: "",
   pos: 0,
   dur: 0,
   thumb: ""
@@ -879,6 +880,10 @@ let lastRenderedPlayState = null;
 let lastRenderedHasSession = false;
 let parsedLyrics = [];
 let activeLyricIdx = -1;
+let currentLyricsSyncType = "none";
+let notchLyricsRafId = 0;
+let notchLyricsPos = 0;
+let notchLyricsPosMs = performance.now();
 const PLAY_SVG_PATH = '<path d="M7 5v14l12-7z"/>';
 const PAUSE_SVG_PATH = '<path d="M7 5h4v14H7zM13 5h4v14h-4z"/>';
 let currentLyricsSource = "";
@@ -5592,6 +5597,7 @@ async function pollSystemMedia() {
       mediaState.artist = info.artist || "";
       mediaState.album = info.album || "";
       mediaState.sourceApp = info.source_app || "";
+      mediaState.videoId = info.video_id || "";
       mediaState.audioPeak = Number(info.audio_peak) || 0;
 
       if (info.duration_secs > 0) {
@@ -5652,6 +5658,7 @@ async function pollSystemMedia() {
       mediaState.artist = "";
       mediaState.album = "";
       mediaState.sourceApp = "";
+      mediaState.videoId = "";
       mediaState.pos = 0;
       mediaState.dur = 0;
       mediaState.thumb = "";
@@ -5662,8 +5669,10 @@ async function pollSystemMedia() {
 
       if (hadSessionOrLyrics) {
         currentLyricsFetchToken++;
+        stopNotchLyricsRaf();
         parsedLyrics = [];
         currentLyricsSource = "";
+        currentLyricsSyncType = "none";
         activeLyricIdx = -1;
         const lyrList = document.getElementById("lyrList");
         if (lyrList) {
@@ -5792,15 +5801,120 @@ document.getElementById("btnReloadLyrics")?.addEventListener("click", (e) => {
   }
 });
 
+function shouldRunNotchLyricsRaf() {
+  if (document.hidden || !mediaState.hasSession || !mediaState.playing) return false;
+  if (parsedLyrics.length === 0 || currentLyricsSyncType !== "word") return false;
+  if (document.body.classList.contains("reduce-fx")) return false;
+  if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) return false;
+  return (isExpanded && mn?.dataset.s === "lyrics") || (!isExpanded && mn?.dataset.s === "mini-lyrics");
+}
+
+function stopNotchLyricsRaf() {
+  if (notchLyricsRafId) {
+    cancelAnimationFrame(notchLyricsRafId);
+    notchLyricsRafId = 0;
+  }
+}
+
+function syncNotchLyricsWordFill(currentSec) {
+  if (activeLyricIdx < 0 || activeLyricIdx >= parsedLyrics.length) return;
+  const item = parsedLyrics[activeLyricIdx];
+  const lead = currentLyricsSyncType === "word" ? 0.150 : 0.115;
+  const activeTime = currentSec + lead;
+  if (Array.isArray(item._wordEls) && item._wordEls.length > 0 && isExpanded && mn?.dataset.s === "lyrics") {
+    for (const w of item._wordEls) {
+      const prog = Math.max(0, Math.min(1, (activeTime - w.start) / w.dur));
+      const pct = `${Math.round(prog * 1000) / 10}%`;
+      if (w._lastPct !== pct) {
+        w._lastPct = pct;
+        w.el.style.setProperty("--fill", pct);
+      }
+      const sung = activeTime >= w.start + w.dur;
+      const lit = activeTime >= w.start && !sung;
+      w.el.classList.toggle("is-sung", sung);
+      w.el.classList.toggle("is-lit", lit);
+    }
+  }
+  const miniEl = document.getElementById("miniLyrText");
+  if (miniEl && !isExpanded && mn?.dataset.s === "mini-lyrics" && item && !item.instrumental) {
+    const nextTime = (activeLyricIdx + 1 < parsedLyrics.length)
+      ? parsedLyrics[activeLyricIdx + 1].time
+      : (mediaState.dur > item.time ? mediaState.dur : item.time + (item.dur || 4.5));
+    const span = Math.max(0.8, nextTime - item.time);
+    const prog = Math.max(0, Math.min(1, (activeTime - item.time) / span));
+    miniEl.style.setProperty("--mini-fill", `${Math.round(prog * 100)}%`);
+    miniEl.classList.toggle("is-karaoke", !!mediaState.playing && !miniEl.classList.contains("dim"));
+  }
+}
+
+function startNotchLyricsRaf() {
+  if (notchLyricsRafId || !shouldRunNotchLyricsRaf()) return;
+  const tick = () => {
+    notchLyricsRafId = 0;
+    if (!shouldRunNotchLyricsRaf()) return;
+    const elapsed = Math.min(0.6, Math.max(0, (performance.now() - notchLyricsPosMs) / 1000));
+    const estPos = notchLyricsPos + elapsed;
+    syncLyricsScroll(estPos, false);
+    syncNotchLyricsWordFill(estPos);
+    notchLyricsRafId = requestAnimationFrame(tick);
+  };
+  notchLyricsRafId = requestAnimationFrame(tick);
+}
+
 function renderParsedLyricsList(sourceLabel) {
   const lyrList = document.getElementById("lyrList");
   lyrList.innerHTML = "";
   parsedLyrics.forEach((item, idx) => {
+    item._wordEls = [];
+    item._dotsEl = null;
     const li = document.createElement("li");
+    if (item.agent === "v2" || item.agent === "v1000") li.classList.add("is-duet-right");
     const sp = document.createElement("span");
     sp.className = "lyr-txt";
-    sp.textContent = item.text;
+    if (item.instrumental) {
+      li.classList.add("is-instrumental");
+      sp.classList.add("k-dots");
+      sp.setAttribute("aria-label", "Nhạc dạo");
+      for (let d = 0; d < 3; d++) sp.appendChild(document.createElement("span"));
+      item._dotsEl = sp;
+    } else if (Array.isArray(item.parts) && item.parts.length > 0) {
+      const mainParts = item.parts.filter((pt) => !pt.bg);
+      const bgParts = item.parts.filter((pt) => pt.bg);
+      if (mainParts.length > 0) {
+        mainParts.forEach((pt) => {
+          const w = document.createElement("span");
+          w.className = "k-word";
+          w.textContent = pt.text;
+          w.style.setProperty("--fill", "0%");
+          item._wordEls.push({ el: w, start: pt.start, dur: Math.max(0.08, pt.dur || 0.28), _lastPct: "0%" });
+          sp.appendChild(w);
+        });
+      } else {
+        sp.textContent = item.text;
+      }
+      if (bgParts.length > 0) {
+        const bgWrap = document.createElement("span");
+        bgWrap.className = "k-bg";
+        bgParts.forEach((pt, bIdx) => {
+          const w = document.createElement("span");
+          w.className = "k-word";
+          w.textContent = bIdx === 0 && bgParts.length === 1 ? `(${pt.text})` : pt.text;
+          w.style.setProperty("--fill", "0%");
+          item._wordEls.push({ el: w, start: pt.start, dur: Math.max(0.08, pt.dur || 0.28), _lastPct: "0%" });
+          bgWrap.appendChild(w);
+        });
+        sp.appendChild(bgWrap);
+      }
+    } else {
+      sp.textContent = item.text;
+    }
     li.appendChild(sp);
+    if (item.romanization) {
+      const rom = document.createElement("span");
+      rom.className = "lyr-roman";
+      rom.textContent = item.romanization;
+      li.appendChild(rom);
+    }
     li.title = `Tua đến câu hát này (${fmtTime(item.time)})`;
     if (idx === 0) li.classList.add("on");
     li.addEventListener("click", (e) => {
@@ -5818,13 +5932,16 @@ function renderParsedLyricsList(sourceLabel) {
   renderMediaUI();
   activeLyricIdx = -1;
   syncLyricsScroll(mediaState.pos, true);
+  startNotchLyricsRaf();
 }
 
 async function fetchLyricsForCurrentSong(title, artist, forceRefresh = false) {
   const lyrList = document.getElementById("lyrList");
   const fetchToken = ++currentLyricsFetchToken;
+  stopNotchLyricsRaf();
   parsedLyrics = [];
   currentLyricsSource = "";
+  currentLyricsSyncType = "none";
   activeLyricIdx = -1;
   lyrList.style.transform = "translateY(0px)";
 
@@ -5843,6 +5960,7 @@ async function fetchLyricsForCurrentSong(title, artist, forceRefresh = false) {
       artist: artist || "",
       durationSecs: mediaState.dur || 0,
       forceRefresh: !!forceRefresh,
+      videoId: mediaState.videoId || null,
     });
     if (fetchToken !== currentLyricsFetchToken) return;
 
@@ -5850,7 +5968,15 @@ async function fetchLyricsForCurrentSong(title, artist, forceRefresh = false) {
       parsedLyrics = res.lines.map((l) => ({
         time: Number(l.time) || 0,
         text: String(l.text || "").trim(),
-      })).filter((l) => l.text.length > 0);
+        dur: Number(l.dur) || 0,
+        parts: Array.isArray(l.parts) ? l.parts.filter((pt) => pt && typeof pt.text === "string" && Number.isFinite(pt.start)) : [],
+        instrumental: Boolean(l.instrumental),
+        agent: typeof l.agent === "string" ? l.agent : null,
+        romanization: typeof l.romanization === "string" && l.romanization.trim() ? l.romanization.trim() : null,
+        _wordEls: [],
+        _dotsEl: null,
+      })).filter((l) => l.instrumental || l.text.length > 0);
+      currentLyricsSyncType = res.sync_type || (parsedLyrics.some((l) => l.parts.length > 0) ? "word" : "line");
 
       if (parsedLyrics.length > 0) {
         renderParsedLyricsList(res.source || "");
@@ -5872,7 +5998,10 @@ async function fetchLyricsForCurrentSong(title, artist, forceRefresh = false) {
 }
 
 function syncLyricsScroll(currentSec, forceLayout = false) {
+  notchLyricsPos = currentSec;
+  notchLyricsPosMs = performance.now();
   if (parsedLyrics.length === 0) {
+    stopNotchLyricsRaf();
     if (mediaState.hasSession && mediaState.title) {
       updateMiniLyricsBarText(mediaState.title, true, 0);
     } else {
@@ -5881,8 +6010,8 @@ function syncLyricsScroll(currentSec, forceLayout = false) {
     return;
   }
   let idx = 0;
-  // Bù nhẹ 0.12s độ trễ render mắt nhìn như Spotify / ZingMP3
-  const leadSec = currentSec + 0.12;
+  // Lead time ported from ytm-rs (0.150s word / 0.115s line)
+  const leadSec = currentSec + (currentLyricsSyncType === "word" ? 0.150 : 0.115);
   const firstLineTime = parsedLyrics[0].time;
   const isInIntro = leadSec < firstLineTime - 0.35;
 
@@ -5891,6 +6020,18 @@ function syncLyricsScroll(currentSec, forceLayout = false) {
     else break;
   }
   const idxChanged = idx !== activeLyricIdx;
+  if (idxChanged && activeLyricIdx >= 0 && parsedLyrics[activeLyricIdx]?._wordEls?.length) {
+    const passed = idx > activeLyricIdx;
+    const fillVal = passed ? "100%" : "0%";
+    parsedLyrics[activeLyricIdx]._wordEls.forEach((w) => {
+      w.el.classList.remove("is-lit");
+      w.el.classList.toggle("is-sung", passed);
+      if (w._lastPct !== fillVal) {
+        w._lastPct = fillVal;
+        w.el.style.setProperty("--fill", fillVal);
+      }
+    });
+  }
   activeLyricIdx = idx;
 
   let lineProgress = 0;
@@ -5904,12 +6045,21 @@ function syncLyricsScroll(currentSec, forceLayout = false) {
   }
 
   if (parsedLyrics[idx]) {
+    const firstNonInst = parsedLyrics.find((l) => !l.instrumental) || parsedLyrics[0];
     if (isInIntro) {
-      updateMiniLyricsBarText(parsedLyrics[0].text, true, 0);
+      updateMiniLyricsBarText(firstNonInst.instrumental ? "..." : firstNonInst.text, true, 0);
     } else {
-      updateMiniLyricsBarText(parsedLyrics[idx].text, !mediaState.playing, lineProgress);
+      const miniText = parsedLyrics[idx].instrumental ? "..." : parsedLyrics[idx].text;
+      updateMiniLyricsBarText(miniText, !mediaState.playing, lineProgress);
     }
   }
+  const miniEl = document.getElementById("miniLyrText");
+  if (miniEl) {
+    miniEl.style.setProperty("--mini-fill", `${Math.round(lineProgress * 100)}%`);
+    miniEl.classList.toggle("is-karaoke", !isInIntro && !!mediaState.playing && !miniEl.classList.contains("dim"));
+  }
+  if (shouldRunNotchLyricsRaf()) startNotchLyricsRaf(); else stopNotchLyricsRaf();
+  syncNotchLyricsWordFill(currentSec);
 
   if (!idxChanged && !forceLayout) return;
   if (!isExpanded || mn?.dataset.s !== "lyrics") return;

@@ -1,5 +1,7 @@
-//! One-click browser SoundCloud OAuth ("Allow") flow.
+//! One-click browser SoundCloud OAuth ("Allow") flow and local Firefox-family cookie import.
 
+use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -96,8 +98,20 @@ pub async fn run_browser_oauth_flow(
         return;
     };
 
-    let allowed_url = url::Url::parse(&login.url).ok().filter(|u| u.scheme() == "https" && matches!(u.host_str(), Some("secure.soundcloud.com" | "soundcloud.com" | "motlysuana.org")));
-    if allowed_url.is_none() { let _ = event_tx.send(AppEvent::AuthFailed("Địa chỉ đăng nhập không được tin cậy".into())); wake(); return; }
+    let allowed_url = url::Url::parse(&login.url).ok().filter(|u| {
+        u.scheme() == "https"
+            && matches!(
+                u.host_str(),
+                Some("secure.soundcloud.com" | "soundcloud.com" | "motlysuana.org")
+            )
+    });
+    if allowed_url.is_none() {
+        let _ = event_tx.send(AppEvent::AuthFailed(
+            "Địa chỉ đăng nhập không được tin cậy".into(),
+        ));
+        wake();
+        return;
+    }
     let _ = webbrowser::open(&login.url);
     let _ = event_tx.send(AppEvent::OAuthLoginUrlReady {
         auth_url: login.url,
@@ -202,6 +216,71 @@ pub(crate) async fn fetch_scnative_me(
         .await
         .map_err(|e| format!("JSON decode error: {e}"))?;
     map_scnative_me(&val)
+}
+
+/// Scans local Firefox / LibreWolf / Zen / Floorp profile directories (read-only temp copy)
+/// for an active SoundCloud `oauth_token` (`2-...`) cookie without locking the running browser.
+pub fn import_firefox_oauth_token() -> Option<String> {
+    let mut roots = Vec::<PathBuf>::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let base = PathBuf::from(appdata);
+        roots.push(base.join("Mozilla").join("Firefox").join("Profiles"));
+        roots.push(base.join("zen").join("Profiles"));
+        roots.push(base.join("librewolf").join("Profiles"));
+        roots.push(base.join("Floorp").join("Profiles"));
+        roots.push(base.join("Waterfox").join("Profiles"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let base = PathBuf::from(home);
+        roots.push(base.join(".mozilla").join("firefox"));
+        roots.push(base.join(".zen"));
+        roots.push(base.join(".librewolf"));
+    }
+
+    let mut db_files = Vec::new();
+    for root in roots {
+        if let Ok(entries) = fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let db = entry.path().join("cookies.sqlite");
+                if db.is_file() {
+                    let modified = db
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    db_files.push((modified, db));
+                }
+            }
+        }
+    }
+
+    // Prefer the most recently modified browser profile first.
+    db_files.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    for (_, db_path) in db_files {
+        for candidate_path in [db_path.with_file_name("cookies.sqlite-wal"), db_path] {
+            if !candidate_path.is_file() {
+                continue;
+            }
+            let tmp = std::env::temp_dir().join(format!(
+                "motly_sc_cookies_{}.tmp",
+                std::process::id()
+            ));
+            let copy_ok = fs::copy(&candidate_path, &tmp).is_ok();
+            let bytes = if copy_ok {
+                let data = fs::read(&tmp).ok();
+                let _ = fs::remove_file(&tmp);
+                data
+            } else {
+                fs::read(&candidate_path).ok()
+            };
+            if let Some(raw) = bytes {
+                if let Some(tok) = scan_bytes_for_oauth_token(&raw) {
+                    return Some(tok);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Scans binary SQLite cookie records for a valid SoundCloud `oauth_token` string near `oauth_token`.

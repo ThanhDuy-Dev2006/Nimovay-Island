@@ -13,7 +13,7 @@ use crate::motly::api::stream::{
     is_preview_url, is_streamable_audio_prefix, stream_hls_from_offset, OffsetStreamOutcome,
     StreamSink,
 };
-use crate::motly::api::SoundCloudClient;
+use crate::motly::api::{verify_public_https_dns, SoundCloudClient};
 use crate::motly::models::StreamQuality;
 
 const MIN_FULL_MP3_PREVIEW_THRESHOLD_BYTES: u64 = 550_000;
@@ -205,7 +205,7 @@ pub(crate) async fn try_stream_oauth_endpoint(
                 let Ok(parsed_target) = Url::parse(&url).and_then(|base| base.join(loc)) else {
                     continue;
                 };
-                if crate::motly::api::verify_public_https_dns(&parsed_target).is_err() {
+                if verify_public_https_dns(&parsed_target).is_err() {
                     continue;
                 }
                 let target_url = parsed_target.to_string();

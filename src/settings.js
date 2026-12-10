@@ -1946,7 +1946,7 @@ const RENDER = {
     const musicPrivacyNote = el(
       "details",
       "settings-provider",
-      `<summary>${uxSvg("shield", 14)}<span>Chi tiết kết nối tài khoản nhạc &amp; quyền riêng tư</span></summary><p>Bạn vẫn nghe, tìm bài, tạo playlist và lưu yêu thích trên máy mà không cần đăng nhập. Khi đăng nhập tài khoản nhạc SoundCloud, Nimovay dùng máy chủ trung gian <b>motlysuana.org</b> để giữ phiên đăng nhập OAuth mà không lưu mật khẩu của bạn.</p>`
+      `<summary>${uxSvg("shield", 14)}<span>Chi tiết kết nối tài khoản nhạc &amp; quyền riêng tư</span></summary><p>Bạn vẫn nghe SoundCloud &amp; YouTube Music, tìm bài, tạo playlist và lưu yêu thích trên máy mà không cần đăng nhập. Khi muốn đồng bộ tài khoản cá nhân, SoundCloud sử dụng luồng OAuth từ dự án nguồn mở <b>MotlySCL</b>, còn YouTube Music đăng nhập trực tiếp trên máy và lưu phiên mã hóa DPAPI.</p>`
     );
 
     const basicRows = [

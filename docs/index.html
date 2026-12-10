@@ -519,7 +519,7 @@
             <li><code>https://www.googleapis.com/auth/tasks</code> — <span data-i18n="priv.gL1">chỉ dùng để đồng bộ 2 chiều công việc của chính bạn giữa Windows Desktop và Google Tasks.</span></li>
             <li><code>https://www.googleapis.com/auth/userinfo.email</code> — <span data-i18n="priv.gL3">chỉ dùng để hiển thị địa chỉ email đang liên kết ngay trong phần Cài đặt.</span></li>
             <li><code>https://www.googleapis.com/auth/calendar</code> — <span data-i18n="priv.gL2">chỉ được yêu cầu khi bạn bật đồng bộ Google Calendar hai chiều.</span></li>
-            <li data-i18n="priv.gL4">Token chỉ nằm dạng mã hóa DPAPI trên thiết bị của bạn và có thể ngắt kết nối bất cứ lúc nào. Nếu đăng nhập SoundCloud trong mục Âm nhạc, luồng xác thực đi qua máy chủ trung gian motlysuana.org.</li>
+            <li data-i18n="priv.gL4">Token chỉ nằm dạng mã hóa DPAPI trên thiết bị của bạn và có thể ngắt kết nối bất cứ lúc nào. Khi đăng nhập YouTube Music, cửa sổ WebView2 cách ly (hoặc Cookie) lưu cục bộ an toàn bằng DPAPI; đăng nhập SoundCloud dùng luồng trình duyệt MotlySCL OAuth (motlysuana.org).</li>
           </ul>
           <p style="margin-top: 14px; display: flex; gap: 18px; flex-wrap: wrap;">
             <a href="./privacy.html" data-i18n="priv.btnPriv">Xem Chính sách Quyền riêng tư</a>
@@ -564,7 +564,7 @@
   <footer class="wrap">
     <div>
       <div data-i18n="foot.desc">Nimovay — Ứng dụng đồng hành Desktop Windows mã nguồn mở (GPL-3.0-only). Xây dựng trên Tauri v2, Rust &amp; Win32.</div>
-      <div style="margin-top: 4px;" data-i18n="foot.credit">Phân hệ âm nhạc tham khảo từ MotlySCL (Motlysuana).</div>
+      <div style="margin-top: 4px;" data-i18n="foot.credit">Phân hệ âm nhạc tham khảo từ MotlySCL (Motlysuana) &amp; ytm-rs (grapedjuice).</div>
     </div>
     <div class="foot-links">
       <a href="https://github.com/ThanhDuy-Dev2006/Nimovay-Island" target="_blank" rel="noopener noreferrer">GitHub</a>

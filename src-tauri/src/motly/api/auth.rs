@@ -269,10 +269,10 @@ impl SoundCloudClient {
     pub async fn verify_token_and_fetch_me(&self) -> Result<User, String> {
         if self.has_direct_token().await {
             let url = format!("{SC_API_V2}/me");
-            let me: MeDto = self.api_request_json(Method::GET, &url).await?;
-
-            self.set_user_id(Some(me.id)).await;
-            return Ok(me_dto_to_user(me));
+            let val: serde_json::Value = self.api_request_json(Method::GET, &url).await?;
+            let user = map_scnative_me(&val)?;
+            self.set_user_id(Some(user.id)).await;
+            return Ok(user);
         }
 
         if let Some(sid) = self.current_session_id().await {
@@ -294,7 +294,7 @@ impl SoundCloudClient {
             return Err(last_err);
         }
 
-        Err("Missing oauth_token or OAuth session".to_string())
+        Err("Chưa kết nối tài khoản SoundCloud".to_string())
     }
 }
 

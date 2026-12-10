@@ -129,12 +129,13 @@ $env:NIMOVAY_SKIP_LOCAL_ENV = "1"
 npm run tauri build
 ```
 
-> Bản công khai không nhúng khóa OAuth. Để đồng bộ Google Tasks & Google Calendar 2 chiều, nạp tệp `client_secret.json` của bạn trong **Cài đặt**. Khi đăng nhập SoundCloud trong Nimovay Music, luồng xác thực đi qua máy chủ trung gian bên thứ ba `motlysuana.org`.
+> Bản công khai không nhúng khóa OAuth. Để đồng bộ Google Tasks & Google Calendar 2 chiều, nạp tệp `client_secret.json` của bạn trong **Cài đặt**. YouTube Music và karaoke đồng bộ từng từ chạy trực tiếp không cần đăng nhập (tuỳ chọn đăng nhập YouTube Music mở cửa sổ WebView2 cách ly hoặc dán Cookie, lưu mã hóa DPAPI trên máy); đăng nhập SoundCloud dùng luồng trình duyệt MotlySCL OAuth (`motlysuana.org`).
 
 ---
 
 ## Tham khảo & Ghi công
 
 - Tham khảo ứng dụng nhạc **[MotlySCL](https://github.com/motly-suana/MotlySCL)** của tác giả **Motlysuana** — https://github.com/motly-suana/MotlySCL (`GPL-3.0`, [THIRD_PARTY_NOTICES_MOTLY.md](THIRD_PARTY_NOTICES_MOTLY.md) & [src/music-licenses.txt](src/music-licenses.txt)).
+- Tham khảo YouTube Music & Karaoke đồng bộ từng từ **[ytm-rs](https://github.com/grapedjuice/ytm-rs)** của tác giả **grapedjuice** — https://github.com/grapedjuice/ytm-rs (`GPL-3.0-only`, [src/music-licenses.txt](src/music-licenses.txt)).
 - Ghi công Kính Taskbar: [THIRD_PARTY_NOTICES_TASKBAR.md](THIRD_PARTY_NOTICES_TASKBAR.md) · **Giấy phép:** [`GPL-3.0-only`](LICENSE).
 - Tác giả & bảo trì: [ThanhDuy-Dev2006](https://github.com/ThanhDuy-Dev2006) · [Báo lỗi / Đề xuất](https://github.com/ThanhDuy-Dev2006/Nimovay-Island/issues)

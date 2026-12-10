@@ -33,6 +33,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering}
 
 mod island_audio;
 mod island_calendar;
+mod island_lyrics;
+pub use island_lyrics::{LyricLine, LyricPart, LyricsResponse};
 use island_calendar::{
     calendar_delete_event, calendar_get_state, calendar_resolve_conflict, calendar_upsert_event,
     google_calendar_disconnect, google_calendar_get_status, google_calendar_start_auth,
@@ -45,9 +47,12 @@ mod island_taskbar_glass;
 mod island_themes;
 mod island_updater;
 mod island_wallpaper;
+pub mod island_web_login;
+mod island_ytm;
 mod motly;
 mod island_music;
-use island_music::{music_state,music_login,music_disconnect,music_catalog,music_action,music_like_soundcloud,music_open_track,music_set_eq,open_music_window};
+pub use island_web_login::maybe_run_web_login_from_args;
+use island_music::{music_state,music_login,music_disconnect,music_catalog,music_action,music_like_soundcloud,music_like_youtube,music_ytm_playlist_mutate,music_open_track,music_set_eq,open_music_window};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
@@ -496,6 +501,8 @@ pub struct MediaInfo {
     pub thumbnail_b64: String,
     pub shuffle: bool,
     pub can_shuffle: bool,
+    #[serde(default)]
+    pub video_id: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -503,19 +510,6 @@ pub struct DroppedFileItem {
     pub name: String,
     pub path: String,
     pub size: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Default)]
-pub struct LyricLine {
-    pub time: f64,
-    pub text: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Default)]
-pub struct LyricsResponse {
-    pub found: bool,
-    pub source: String,
-    pub lines: Vec<LyricLine>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
@@ -1755,6 +1749,7 @@ fn parse_lrc_string(raw_lrc: &str) -> Vec<LyricLine> {
             lines.push(LyricLine {
                 time: t,
                 text: text.clone(),
+                ..Default::default()
             });
         }
     }
@@ -2222,6 +2217,7 @@ fn fetch_lrclib_exact(track: &str, artist: &str, duration_secs: f64) -> Option<V
             .map(|(i, txt)| LyricLine {
                 time: (i as f64) * 3.8,
                 text: txt.to_string(),
+                ..Default::default()
             })
             .collect();
         if lines.len() >= 3 {
@@ -2389,6 +2385,7 @@ fn search_lrclib_lyrics(
                 .map(|(i, txt)| LyricLine {
                     time: (i as f64) * 3.8,
                     text: txt.to_string(),
+                    ..Default::default()
                 })
                 .collect();
             if lines.len() >= 4 {
@@ -2631,6 +2628,7 @@ fn resolve_mashup_x_lyrics(
         combined.push(LyricLine {
             time: current_offset,
             text: name.clone(),
+            ..Default::default()
         });
         let first_t = lines.first().map(|l| l.time).unwrap_or(0.0);
         let shift_in_part = if idx > 0 && first_t > 8.0 {
@@ -2645,6 +2643,7 @@ fn resolve_mashup_x_lyrics(
             combined.push(LyricLine {
                 time: (adj_t * 100.0).round() / 100.0,
                 text: l.text,
+                ..Default::default()
             });
         }
         if idx + 1 < part_count {
@@ -2818,6 +2817,7 @@ fn resolve_youtube_description_lyrics(
             .map(|(i, (start_sec, song_name))| LyricLine {
                 time: *start_sec,
                 text: format!("{:02}. {}", i + 1, song_name),
+                ..Default::default()
             })
             .collect();
 
@@ -2839,6 +2839,7 @@ fn resolve_youtube_description_lyrics(
                             LyricLine {
                                 time: 0.0,
                                 text: format!("{} ({})", strip_brackets_and_noise(title), orig_name),
+                                ..Default::default()
                             },
                         );
                         return Some(("YouTube + NetEase LRC".to_string(), lrc_lines));
@@ -2905,12 +2906,32 @@ fn resolve_youtube_description_lyrics(
             .map(|(i, text)| LyricLine {
                 time: 8.0 + (i as f64) * step,
                 text,
+                ..Default::default()
             })
             .collect();
         return Some(("YouTube Description".to_string(), lines));
     }
 
     None
+}
+
+fn cache_lyrics_response(cache_key: &str, resp: &LyricsResponse) {
+    if !resp.found || resp.lines.is_empty() {
+        return;
+    }
+    let mut guard = LYRICS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() >= 64 && !map.contains_key(cache_key) {
+        if let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, (seq, _))| *seq)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+    }
+    let seq = LYRICS_CACHE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    map.insert(cache_key.to_string(), (seq, resp.clone()));
 }
 
 #[tauri::command]
@@ -2920,95 +2941,108 @@ async fn fetch_lyrics_smart(
     artist: String,
     duration_secs: f64,
     force_refresh: Option<bool>,
+    video_id: Option<String>,
 ) -> Result<LyricsResponse, String> {
     ensure_window_allowed(window.label(), &["main", "notch_*", "music"])?;
-    tauri::async_runtime::spawn_blocking(move || {
-        if is_generic_platform_or_non_song(&title, &artist) {
-            return LyricsResponse {
-                found: false,
-                source: String::new(),
-                lines: Vec::new(),
-            };
-        }
+    if is_generic_platform_or_non_song(&title, &artist) {
+        return Ok(LyricsResponse::default());
+    }
 
-        let clean_t = strip_brackets_and_noise(&title);
-        let clean_a = strip_brackets_and_noise(&artist);
-        if clean_t.is_empty() || is_generic_platform_or_non_song(&clean_t, &clean_a) {
-            return LyricsResponse {
-                found: false,
-                source: String::new(),
-                lines: Vec::new(),
-            };
-        }
+    let clean_t = strip_brackets_and_noise(&title);
+    let clean_a = strip_brackets_and_noise(&artist);
+    if clean_t.is_empty() || is_generic_platform_or_non_song(&clean_t, &clean_a) {
+        return Ok(LyricsResponse::default());
+    }
 
-        let cache_key = format!(
+    let clean_vid = video_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| island_ytm::is_valid_video_id(v))
+        .map(str::to_string);
+
+    let cache_key = if let Some(ref vid) = clean_vid {
+        format!("ytm:{vid}")
+    } else {
+        format!(
             "{}|{}|{}",
             clean_t.to_lowercase(),
             clean_a.to_lowercase(),
             (duration_secs / 4.0).round() as i32
-        );
-        if !force_refresh.unwrap_or(false) {
-            if let Ok(guard) = LYRICS_CACHE.lock() {
-                if let Some(map) = guard.as_ref() {
-                    if let Some((_, cached)) = map.get(&cache_key) {
-                        return cached.clone();
-                    }
-                }
+        )
+    };
+
+    if !force_refresh.unwrap_or(false) {
+        let guard = LYRICS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = guard.as_ref() {
+            if let Some((_, cached)) = map.get(&cache_key) {
+                return Ok(cached.clone());
             }
         }
+    }
 
-        let cache_store = |resp: &LyricsResponse| {
-            if !resp.found || resp.lines.is_empty() {
-                return;
+    let low_title = title.to_lowercase();
+    let is_playlist_like = duration_secs > 600.0
+        || low_title.contains("playlist")
+        || low_title.contains("tổng hợp")
+        || low_title.contains("bxh ")
+        || low_title.contains("nhạc trẻ")
+        || low_title.contains("nonstop")
+        || low_title.contains("lofi");
+
+    let mut rich_plain_fallback: Option<LyricsResponse> = None;
+    if !is_playlist_like {
+        if let Some(rich) = island_lyrics::fetch_rich_lyrics(
+            &clean_t,
+            &clean_a,
+            &title,
+            &artist,
+            duration_secs,
+            clean_vid.as_deref(),
+        )
+        .await
+        {
+            if rich.sync_type == "word" || rich.sync_type == "line" {
+                cache_lyrics_response(&cache_key, &rich);
+                return Ok(rich);
             }
-            if let Ok(mut guard) = LYRICS_CACHE.lock() {
-                let map = guard.get_or_insert_with(HashMap::new);
-                if map.len() >= 64 && !map.contains_key(&cache_key) {
-                    if let Some(oldest_key) = map
-                        .iter()
-                        .min_by_key(|(_, (seq, _))| *seq)
-                        .map(|(k, _)| k.clone())
-                    {
-                        map.remove(&oldest_key);
-                    }
-                }
-                let seq = LYRICS_CACHE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-                map.insert(cache_key.clone(), (seq, resp.clone()));
+            rich_plain_fallback = Some(rich);
+        }
+    }
+
+    let cache_key_blocking = cache_key.clone();
+    let blocking_res = tauri::async_runtime::spawn_blocking(move || {
+        let make_resp = |src: String, mut lines: Vec<LyricLine>| -> LyricsResponse {
+            let sync_type = island_lyrics::derive_sync_type(&lines).to_string();
+            if sync_type == "line" {
+                lines = island_lyrics::insert_instrumentals(
+                    lines,
+                    (duration_secs * 1000.0).round() as i32,
+                );
+            }
+            LyricsResponse {
+                found: !lines.is_empty(),
+                source: src,
+                lines,
+                sync_type,
+                credit: None,
             }
         };
 
         // 0. Nếu là video tổng hợp / Playlist dài (> 10 phút) hoặc tiêu đề có chữ Playlist / Tổng hợp / BXH, ưu tiên bóc tách mô tả YouTube trước
-        let low_title = title.to_lowercase();
-        let is_playlist_like = duration_secs > 600.0
-            || low_title.contains("playlist")
-            || low_title.contains("tổng hợp")
-            || low_title.contains("bxh ")
-            || low_title.contains("nhạc trẻ")
-            || low_title.contains("nonstop")
-            || low_title.contains("lofi");
         if is_playlist_like {
             if let Some((src, lines)) = resolve_youtube_description_lyrics(&title, &artist, duration_secs) {
-                let resp = LyricsResponse {
-                    found: true,
-                    source: src,
-                    lines,
-                };
-                cache_store(&resp);
+                let resp = make_resp(src, lines);
+                cache_lyrics_response(&cache_key_blocking, &resp);
                 return resp;
             }
-            // Với video mix/tổng hợp dài trên 12 phút không có tracklist mô tả, dừng ngay để không gọi curl tìm lời đơn lẻ gây tốn CPU/Disk
             if duration_secs > 720.0 {
-                return LyricsResponse {
-                    found: false,
-                    source: String::new(),
-                    lines: Vec::new(),
-                };
+                return LyricsResponse::default();
             }
         }
 
         let a_prim = extract_primary_artist(&clean_a);
 
-        // 1. Nếu tiêu đề chứa dấu " - " (có thể 2 hoặc 3 nhánh như "Quan Sơn Tửu / 关山酒 - Đẳng Thập Yêu Quân - ThinhGia Remix")
+        // 1. Nếu tiêu đề chứa dấu " - "
         let dash_segs: Vec<&str> = clean_t
             .split(" - ")
             .map(|s| s.trim())
@@ -3023,7 +3057,6 @@ async fn fetch_lyrics_smart(
             let seg0_prim = extract_primary_artist(seg0);
             let seg1_prim = extract_primary_artist(seg1);
 
-            // Kiểm tra xem seg0 có trùng với tên kênh/ca sĩ không (vd: "Sơn Tùng M-TP - Hãy Trao Cho Anh")
             let seg0_tokens = normalize_for_match(seg0);
             let art_tokens = normalize_for_match(&clean_a);
             let seg0_is_artist = !art_tokens.is_empty()
@@ -3053,19 +3086,15 @@ async fn fetch_lyrics_smart(
                     if let Some((src, lines)) =
                         find_best_song_lyrics_with_meta(&clean_t, song_cand, eff_art, duration_secs)
                     {
-                        let resp = LyricsResponse {
-                            found: true,
-                            source: src,
-                            lines,
-                        };
-                        cache_store(&resp);
+                        let resp = make_resp(src, lines);
+                        cache_lyrics_response(&cache_key_blocking, &resp);
                         return resp;
                     }
                 }
             }
         }
 
-        // 2. Nếu tiêu đề gốc có dấu "|" (vd: "海屿你 x 就忘了吧DJ 2026 | Biển, Đảo Và Em x Thôi Hãy Quên Đi Remix"), thử từng vế
+        // 2. Nếu tiêu đề gốc có dấu "|"
         if title.contains('|') {
             for raw_seg in title.split('|') {
                 let seg_clean = strip_brackets_and_noise(raw_seg);
@@ -3080,12 +3109,8 @@ async fn fetch_lyrics_smart(
                     if let Some((src, lines)) =
                         find_best_song_lyrics_with_meta(&seg_clean, &seg_song, &a_prim, duration_secs)
                     {
-                        let resp = LyricsResponse {
-                            found: true,
-                            source: src,
-                            lines,
-                        };
-                        cache_store(&resp);
+                        let resp = make_resp(src, lines);
+                        cache_lyrics_response(&cache_key_blocking, &resp);
                         return resp;
                     }
                 }
@@ -3103,23 +3128,15 @@ async fn fetch_lyrics_smart(
             if let Some((src, lines)) =
                 find_best_song_lyrics_with_meta(&combined, &song_only, &clean_a, duration_secs)
             {
-                let resp = LyricsResponse {
-                    found: true,
-                    source: src,
-                    lines,
-                };
-                cache_store(&resp);
+                let resp = make_resp(src, lines);
+                cache_lyrics_response(&cache_key_blocking, &resp);
                 return resp;
             }
             if let Some((src, lines)) =
                 find_best_song_lyrics_with_meta(&clean_t, &song_only, &clean_a, duration_secs)
             {
-                let resp = LyricsResponse {
-                    found: true,
-                    source: src,
-                    lines,
-                };
-                cache_store(&resp);
+                let resp = make_resp(src, lines);
+                cache_lyrics_response(&cache_key_blocking, &resp);
                 return resp;
             }
         }
@@ -3127,12 +3144,8 @@ async fn fetch_lyrics_smart(
         // 4. Dự phòng khớp chính xác theo tên bài + nghệ sĩ
         if !clean_t.is_empty() && !clean_a.is_empty() {
             if let Some(lines) = fetch_lrclib_exact(&clean_t, &clean_a, duration_secs) {
-                let resp = LyricsResponse {
-                    found: true,
-                    source: "Trực tuyến".into(),
-                    lines,
-                };
-                cache_store(&resp);
+                let resp = make_resp("Trực tuyến".into(), lines);
+                cache_lyrics_response(&cache_key_blocking, &resp);
                 return resp;
             }
         }
@@ -3140,24 +3153,25 @@ async fn fetch_lyrics_smart(
         // 5. Dự phòng: bóc tách lời từ phần mô tả YouTube nếu có
         if !is_playlist_like {
             if let Some((src, lines)) = resolve_youtube_description_lyrics(&title, &artist, duration_secs) {
-                let resp = LyricsResponse {
-                    found: true,
-                    source: src,
-                    lines,
-                };
-                cache_store(&resp);
+                let resp = make_resp(src, lines);
+                cache_lyrics_response(&cache_key_blocking, &resp);
                 return resp;
             }
         }
 
-        LyricsResponse {
-            found: false,
-            source: String::new(),
-            lines: Vec::new(),
-        }
+        LyricsResponse::default()
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+
+    if blocking_res.found && !blocking_res.lines.is_empty() {
+        return Ok(blocking_res);
+    }
+    if let Some(plain_resp) = rich_plain_fallback {
+        cache_lyrics_response(&cache_key, &plain_resp);
+        return Ok(plain_resp);
+    }
+    Ok(LyricsResponse::default())
 }
 
 // ============================================================
@@ -3504,6 +3518,7 @@ fn fetch_media_on_mta_thread(
         audio_peak,
         shuffle,
         can_shuffle,
+        video_id: String::new(),
     }
 }
 
@@ -3635,6 +3650,7 @@ fn get_system_media(
                 audio_peak: m.audio_peak,
                 shuffle: m.shuffle,
                 can_shuffle: m.can_shuffle,
+                video_id: m.video_id.clone(),
             })
         }
     } else {
@@ -16949,6 +16965,8 @@ pub fn run() {
             music_catalog,
             music_action,
             music_like_soundcloud,
+            music_like_youtube,
+            music_ytm_playlist_mutate,
             music_open_track,
             music_set_eq,
             close_settings_window,
