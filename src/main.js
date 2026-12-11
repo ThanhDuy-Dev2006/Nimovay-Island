@@ -3873,7 +3873,7 @@ function syncMainTimersAndDemand() {
   const needGoogleTasksBg =
     islandSettingsLoaded &&
     myWindowLabel === "main" &&
-    !hiddenOrFs &&
+    (!hiddenOrFs || !!settings.enableWidgets) &&
     !!googleTasksStatus?.connected &&
     shouldRunGoogleTasksAutoSync();
   if (needGoogleTasksBg) {

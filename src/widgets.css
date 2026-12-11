@@ -3953,8 +3953,8 @@ html[data-theme-mode="light"] .dwe-color-input {
   font-size: 16px;
 }
 
-#widgetsStage.desktop-paused,
-#widgetsStage.desktop-paused * {
+#widgetsStage.desktop-paused .widget-card:not(.keep-alive-fs),
+#widgetsStage.desktop-paused .widget-card:not(.keep-alive-fs) * {
   animation-play-state: paused !important;
 }
 

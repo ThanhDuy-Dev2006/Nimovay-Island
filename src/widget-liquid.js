@@ -890,7 +890,7 @@
       }
       if (["media_strip", "vinyl_media", "glass_strip"].includes(w.type)) {
         const m = ctx.media;
-        if (m?.has_session && m?.playing) {
+        if (!ctx.paused && m?.has_session && m?.playing) {
           const dur = Number(m.duration_secs) || 0;
           const pos = Math.max(0, Math.min(dur || 99999, Number(ctx.mediaPosSecs) || 0));
           const pct = dur > 0 ? Math.max(0, Math.min(100, (pos / dur) * 100)) : 0;

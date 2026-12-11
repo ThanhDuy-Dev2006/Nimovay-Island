@@ -1295,11 +1295,24 @@ const BLOOM_WAVE_SIN = Array.from({ length: 65 }, (_, i) => ({
 }));
 const BLOOM_WAVE_FLAT_POINTS = BLOOM_WAVE_SIN.map((p) => `${p.x},24.00`).join(" ");
 const TIMER_WIDGET_TYPES = new Set([
-  "clock", "digital", "flip_clock", "world", "calendar", "month", "countdown",
-  "sun_cycle", "moon_phase", "bloom_clock", "bloom_day", "mist_clock", "mist_weather",
+  "clock", "digital", "flip_clock", "world", "calendar", "month", "smart_calendar", "countdown",
+  "stopwatch", "sun_cycle", "moon_phase", "bloom_clock", "bloom_day", "mist_clock", "mist_weather",
   "mond_clock", "robot_day", "robot_date", "mond_media", "mist_visualizer",
   "glass_strip", "led_clock", "media_strip", "vinyl_media", "hybrid_clock",
   "day_card", "prayer_times", "minimal_clock", "calendar_agenda"
+]);
+const ALWAYS_ACTIVE_TIME_CAL_TYPES = new Set([
+  "clock", "digital", "flip_clock", "world", "calendar", "month", "smart_calendar",
+  "calendar_agenda", "countdown", "stopwatch", "sun_cycle", "moon_phase",
+  "bloom_clock", "bloom_day", "mist_clock", "mond_clock", "robot_day", "robot_date",
+  "glass_strip", "led_clock", "hybrid_clock", "day_card", "prayer_times", "minimal_clock"
+]);
+const ALWAYS_ACTIVE_TASK_TYPES = new Set([
+  "tasks", "tasks_today", "memo_checklist", "notes_glass"
+]);
+const ALWAYS_ACTIVE_WIDGET_TYPES = new Set([
+  ...ALWAYS_ACTIVE_TIME_CAL_TYPES,
+  ...ALWAYS_ACTIVE_TASK_TYPES
 ]);
 let widgetByIdCache = new Map();
 let widgetCardCache = [];
@@ -1334,10 +1347,11 @@ function isMonitorCoveredByWallpaperStatus() {
 }
 
 function computeDesktopPaused() {
-  return document.hidden || Boolean(hwSnapshot.fullscreen_hidden) || isMonitorCoveredByWallpaperStatus();
+  const globalFs = themeMonitors.length <= 1 && Boolean(hwSnapshot.fullscreen_hidden);
+  return document.hidden || globalFs || isMonitorCoveredByWallpaperStatus();
 }
 
-function needsSecondPrecisionTick() {
+function needsSecondPrecisionTick(onlyAlwaysActive = false) {
   const monId = getCurrentMonitorId();
   const mediaPlaying = Boolean(widgetMedia?.has_session && widgetMedia?.playing);
   return placedWidgets.some((w) => {
@@ -1345,8 +1359,9 @@ function needsSecondPrecisionTick() {
     if (w.type === "clock") return w.opts?.showSeconds !== false;
     if (w.type === "digital") return Boolean(w.opts?.showSeconds);
     if (w.type === "led_clock" || w.type === "hybrid_clock") return Boolean(w.opts?.showSeconds);
-    if (w.type === "glass_strip") return Boolean(w.opts?.showSeconds) || mediaPlaying;
+    if (w.type === "glass_strip") return Boolean(w.opts?.showSeconds) || (!onlyAlwaysActive && mediaPlaying);
     if (w.type === "stopwatch") return Boolean(stopwatchStates.get(w.id)?.running);
+    if (onlyAlwaysActive) return false;
     if (w.type === "mond_media") return mediaPlaying && !w.opts?.refStyle;
     if (w.type === "mist_visualizer" || w.type === "media_strip" || w.type === "vinyl_media") return mediaPlaying;
     return false;
@@ -1354,11 +1369,18 @@ function needsSecondPrecisionTick() {
 }
 
 function getDesiredWidgetTickIntervalMs() {
-  if (viewMode !== "widgets" || isDesktopPaused) return 0;
-  if (needsSecondPrecisionTick()) return 1000;
+  if (viewMode !== "widgets") return 0;
   const monId = getCurrentMonitorId();
+  if (isDesktopPaused) {
+    if (needsSecondPrecisionTick(true)) return 1000;
+    const hasAlwaysActive = placedWidgets.some(
+      (w) => isWidgetVisibleOnMonitor(w, monId) && ALWAYS_ACTIVE_WIDGET_TYPES.has(w.type)
+    );
+    return hasAlwaysActive ? 15000 : 0;
+  }
+  if (needsSecondPrecisionTick(false)) return 1000;
   const hasAnyTimerWidget = placedWidgets.some(
-    (w) => isWidgetVisibleOnMonitor(w, monId) && TIMER_WIDGET_TYPES.has(w.type)
+    (w) => isWidgetVisibleOnMonitor(w, monId) && (TIMER_WIDGET_TYPES.has(w.type) || ALWAYS_ACTIVE_WIDGET_TYPES.has(w.type))
   );
   return hasAnyTimerWidget ? 15000 : 0;
 }
@@ -1380,7 +1402,7 @@ function syncWidgetTickTimer() {
   }
   widgetTickIntervalMs = desiredMs;
   widgetTickTimer = setInterval(() => {
-    if (!isDesktopPaused) updateWidgetsTick("timer");
+    updateWidgetsTick("timer");
   }, desiredMs);
 }
 
@@ -1490,15 +1512,10 @@ async function syncWidgetDataSources() {
       agendaTimer = null;
     }
   } else {
-    if (!isDesktopPaused && (!loadedWidgetSources.agenda || Date.now() - lastAgendaFetchedAt >= 5 * 60 * 1000)) {
+    if (!loadedWidgetSources.agenda || Date.now() - lastAgendaFetchedAt >= 5 * 60 * 1000) {
       tasks.push(fetchAgenda());
     }
-    if (!isDesktopPaused) {
-      if (!agendaTimer) agendaTimer = setInterval(fetchAgenda, 5 * 60 * 1000);
-    } else if (agendaTimer) {
-      clearInterval(agendaTimer);
-      agendaTimer = null;
-    }
+    if (!agendaTimer) agendaTimer = setInterval(fetchAgenda, 5 * 60 * 1000);
   }
 
   if (!needs.todos) {
@@ -3044,7 +3061,7 @@ function syncStopwatchUiInPlace() {
 
 function stepStopwatchRaf() {
   stopwatchRaf = null;
-  if (viewMode !== "widgets" || isDesktopPaused) return;
+  if (viewMode !== "widgets") return;
   if (syncStopwatchUiInPlace()) {
     stopwatchRaf = requestAnimationFrame(stepStopwatchRaf);
   }
@@ -3052,7 +3069,7 @@ function stepStopwatchRaf() {
 
 function syncStopwatchRaf() {
   const monId = getCurrentMonitorId();
-  const shouldRun = viewMode === "widgets" && !isDesktopPaused && placedWidgets.some((w) => {
+  const shouldRun = viewMode === "widgets" && placedWidgets.some((w) => {
     return w.type === "stopwatch" && isWidgetVisibleOnMonitor(w, monId) && stopwatchStates.get(w.id)?.running;
   });
   if (shouldRun && !stopwatchRaf) {
@@ -3076,28 +3093,17 @@ function syncWidgetRuntimePause(forceSync = false) {
   if (!widgetsBootDone && !forceSync) return;
 
   if (isDesktopPaused) {
-    if (widgetTickTimer) {
-      clearInterval(widgetTickTimer);
-      widgetTickTimer = null;
-      widgetTickIntervalMs = 0;
-    }
     if (binPollTimer) {
       clearInterval(binPollTimer);
       binPollTimer = null;
-    }
-    if (agendaTimer) {
-      clearInterval(agendaTimer);
-      agendaTimer = null;
     }
     if (mediaPollTimer) {
       clearInterval(mediaPollTimer);
       mediaPollTimer = null;
     }
-    if (stopwatchRaf) {
-      cancelAnimationFrame(stopwatchRaf);
-      stopwatchRaf = null;
-    }
     if (typeof stopReferenceLyricsTimer === "function") stopReferenceLyricsTimer();
+    syncStopwatchRaf();
+    syncWidgetTickTimer();
     syncMistVisualizerSpectrum();
     reportVisualizerDemand();
     return;
@@ -3470,7 +3476,8 @@ function renderWidgets() {
     const card = document.createElement("div");
     const sizeCls = `size-${effSize}`;
     const styleCls = resolveCardStyleClass(w);
-    card.className = `widget-card glass-surface ${sizeCls} ${styleCls}${layoutLocked ? " is-locked" : ""}`.trim();
+    const keepAliveCls = typeof ALWAYS_ACTIVE_WIDGET_TYPES !== "undefined" && ALWAYS_ACTIVE_WIDGET_TYPES.has(w.type) ? " keep-alive-fs" : "";
+    card.className = `widget-card glass-surface ${sizeCls} ${styleCls}${layoutLocked ? " is-locked" : ""}${keepAliveCls}`.trim();
     const editable = arrangingWidgets || editingWidgetId === w.id;
     if (editable) {
       card.classList.add("is-editable");
@@ -4187,7 +4194,7 @@ function updateWidgetsTick(reason = "timer") {
   const liquidMod = typeof window !== "undefined" ? window.LiquidWidgets : null;
   const liquidCtx = liquidMod ? buildLiquidContext(now) : null;
 
-  if (reason === "timer" && widgetMedia?.has_session && widgetMedia?.playing) {
+  if (!isDesktopPaused && reason === "timer" && widgetMedia?.has_session && widgetMedia?.playing) {
     if (mondProgressCache.length) syncMondMediaProgressInPlace();
     if (mistProgressCache.length) syncMistVisualizerProgressInPlace();
   }
@@ -4197,6 +4204,7 @@ function updateWidgetsTick(reason = "timer") {
     if (!card.isConnected || card.classList.contains("dragging")) return;
     const w = widgetByIdCache.get(entry.id) || placedWidgets.find((x) => x.id === entry.id);
     if (!w || !body) return;
+    if (reason === "timer" && isDesktopPaused && !ALWAYS_ACTIVE_WIDGET_TYPES.has(w.type)) return;
 
     if (liquidMod?.LIQUID_TYPES_SET?.has(w.type) && liquidCtx) {
       if (liquidMod.updateInPlace(card, body, w, reason, liquidCtx)) {
@@ -4263,7 +4271,7 @@ function updateWidgetsTick(reason = "timer") {
         shouldUpdate = minChanged;
       } else if (w.type === "glass_strip" || w.type === "led_clock") {
         shouldUpdate = !!w.opts?.showSeconds || minChanged;
-      } else if (w.type === "month" || w.type === "calendar" || w.type === "smart_calendar" || w.type === "calendar_agenda" || w.type === "day_card" || w.type === "mist_weather" || w.type === "robot_day" || w.type === "bloom_day") {
+      } else if (w.type === "month" || w.type === "calendar" || w.type === "smart_calendar" || w.type === "calendar_agenda" || w.type === "day_card" || w.type === "mist_weather" || w.type === "robot_day" || w.type === "bloom_day" || w.type === "tasks" || w.type === "tasks_today") {
         shouldUpdate = dayChanged;
       }
     }
@@ -4276,7 +4284,7 @@ function updateWidgetsTick(reason = "timer") {
     }
   });
 
-  if ((reason === "timer" || reason === "media" || reason === "lyrics") && typeof syncReferenceLyricsInPlace === "function") {
+  if (!isDesktopPaused && (reason === "timer" || reason === "media" || reason === "lyrics") && typeof syncReferenceLyricsInPlace === "function") {
     syncReferenceLyricsInPlace();
   }
   if (reason === "media" && hasMistVis) {
